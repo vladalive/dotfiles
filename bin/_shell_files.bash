@@ -29,8 +29,8 @@ shell_files() {
       esac
     done
 
-    # The signing wrapper git runs as gpg.program.
-    printf '%s\n' dot_local/bin/executable_gpg-sign-retry
+    # The GnuPG signing wrappers.
+    printf '%s\n' dot_local/bin/executable_gpg dot_local/bin/executable_gpg-sign-retry
 
     # This repository's own tooling.
     for candidate in "${root}"/bin/*; do
