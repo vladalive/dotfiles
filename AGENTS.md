@@ -75,6 +75,8 @@ Use `chezmoi diff` to inspect live drift. Use `chezmoi add <target>` or
 - `private_dot_config/git/config.d/` - the Git configuration, one file per theme; `dot_gitconfig` holds identity and the include list and nothing else
 - `private_dot_config/git/bin/` - the Git helper scripts the aliases call; sh for thin wrappers, Ruby for anything that deletes
 - `private_dot_gnupg/private_gpg-agent.conf` - the only file managed in `~/.gnupg` (never keys): a one-year passphrase cache, so unattended agents can still sign commits a day after the key was unlocked. A running gpg-agent reads it only on reload, and a reload flushes every cached passphrase, so no `run_onchange_` script may reload it; the next agent start picks it up
+- `dot_local/bin/executable_gpg-sign-retry` - git's `gpg.program` (`10-auth.gitconfig`, found on PATH because git does not expand `~` there): signs through gpg, and when the cache is empty runs `gpg-preset-signing` and signs once more, so a commit in the window after a gpg-agent restart no longer dies with `cannot open '/dev/tty'`. `gpg-preset-signing.timer` runs every 5 minutes for the same reason
+- `dot_local/bin/executable_gpg` - PATH shim for the plain `gpg --clearsign` stdin command without a controlling terminal. It uses the same signing retry and forwards other invocations to the next `gpg` in PATH
 - `spec/` - RSpec coverage for the Ruby helpers, chezmoi-ignored
 - `test/bats/` - Bats coverage for the sh helpers, chezmoi-ignored
 - `bin/` - this repo's own tooling (`check`, `lint-shell`, `fmt-shell`, `test-bats`), chezmoi-ignored

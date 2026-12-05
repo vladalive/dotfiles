@@ -1,0 +1,20 @@
+#!/bin/sh
+# Keep the usual gpg from PATH. With no controlling tty, retry the plain
+# stdin clearsign command with the same preset helper Git uses.
+remaining="${PATH}:"
+while [ -n "${remaining}" ]; do
+  directory="${remaining%%:*}"
+  remaining="${remaining#*:}"
+  program="${directory:-.}/gpg"
+  # Skip this shim even if another PATH entry reaches it through a symlink.
+  # shellcheck disable=SC3013
+  if [ -f "${program}" ] && [ -x "${program}" ] && [ ! "${program}" -ef "$0" ]; then
+    if [ "$#" -eq 1 ] && { [ "$1" = --clearsign ] || [ "$1" = --clear-sign ]; } && ! (: </dev/tty) 2>/dev/null; then
+      GPG_SIGN_RETRY_PROGRAM="${program}" exec "$(dirname "$0")/gpg-sign-retry" "$@"
+    fi
+    exec "${program}" "$@"
+  fi
+done
+
+echo 'gpg: no GnuPG executable found in PATH' >&2
+exit 127

@@ -1,0 +1,64 @@
+#!/bin/sh
+# gpg-sign-retry <gpg arguments>
+#
+# Used by git's gpg.program and the tty-less clearsign shim. If signing fails
+# because gpg-agent lost the cached passphrase after a restart, run
+# gpg-preset-signing and sign once more (agents-backlog#1505).
+#
+# The payload on stdin is kept in a file for the second try.
+# Only the final signing attempt's output reaches the caller.
+#
+# GPG_PRESET_SIGNING overrides the unlock command (default: gpg-preset-signing
+# next to this script, else ~/.config/git/bin).
+set -u
+
+tmp="$(mktemp -d)" || exit 2
+trap 'rm -rf "${tmp}"' EXIT
+trap 'exit 1' HUP INT TERM
+cat >"${tmp}/in" || exit 2
+
+sign() {
+  if [ -n "${GPG_SIGN_RETRY_PROGRAM:-}" ]; then
+    "${GPG_SIGN_RETRY_PROGRAM}" --pinentry-mode error --status-fd=3 "$@" 3>"${tmp}/status"
+  else
+    gpg "$@"
+  fi <"${tmp}/in" >"${tmp}/out" 2>"${tmp}/err"
+}
+
+needs_preset() {
+  if [ -n "${GPG_SIGN_RETRY_PROGRAM:-}" ]; then
+    # The low 16 bits hold the libgpg-error code. Pinentry mode 'error'
+    # returns GPG_ERR_NO_PIN_ENTRY (85) when the agent needs a passphrase.
+    awk '$1 == "[GNUPG:]" && $2 == "FAILURE" && $3 == "sign" && $4 % 65536 == 85 { locked = 1 }
+         END { exit !locked }' "${tmp}/status"
+  else
+    grep -q -e NEED_PASSPHRASE -e "cannot open '/dev/tty'" -e 'No passphrase given' -e 'Inappropriate ioctl for device' -e 'No pinentry' "${tmp}/err"
+  fi
+}
+
+finish() {
+  cat "${tmp}/out"
+  cat "${tmp}/err" >&2
+}
+
+sign "$@"
+status=$?
+
+if [ "${status}" -ne 0 ] && needs_preset; then
+  preset="${GPG_PRESET_SIGNING:-}"
+  if [ -z "${preset}" ]; then
+    preset="$(dirname "$0")/gpg-preset-signing"
+    [ -x "${preset}" ] || preset="${HOME}/.config/git/bin/gpg-preset-signing"
+  fi
+  if [ -x "${preset}" ] && "${preset}" >&2; then
+    sign "$@"
+    status=$?
+  elif [ -n "${GPG_SIGN_RETRY_PROGRAM:-}" ]; then
+    # Let GnuPG use its configured pinentry when preset is unavailable.
+    "${GPG_SIGN_RETRY_PROGRAM}" "$@" <"${tmp}/in"
+    exit "$?"
+  fi
+fi
+
+finish
+exit "${status}"
