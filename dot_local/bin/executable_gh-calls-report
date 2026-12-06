@@ -1,0 +1,91 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# gh-calls-report: reads the gh call journal (see the gh wrapper next to this
+# file) and says which callers made the most calls in the busiest minutes -
+# the count GitHub's secondary rate limit is spent on (agents-backlog#1746).
+#
+#   gh-calls-report [--dir DIR] [--date YYYY-MM-DD] [--from HH:MM] [--to HH:MM]
+#                   [--top N]
+#
+# Times are UTC, like the journal. Without --date every journal file is read.
+
+require 'optparse'
+
+module GhCallsReport
+  Call = Struct.new(:time, :pid, :callers, :cwd, :command, keyword_init: true) do
+    def minute = time[0, 16]
+    def clock = time[11, 5]
+  end
+
+  module_function
+
+  def parse(lines)
+    lines.filter_map do |line|
+      time, pid, callers, cwd, command = line.chomp.split("\t", 5)
+      next unless time&.match?(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/) && command
+
+      Call.new(time: time, pid: pid, callers: callers, cwd: cwd, command: command)
+    end
+  end
+
+  def read(dir, date)
+    files = Dir.glob(File.join(dir, date ? "#{date}.tsv" : '*.tsv')).sort
+    parse(files.flat_map { |f| File.readlines(f, chomp: false) })
+  end
+
+  def within(calls, from, to)
+    calls.select { |c| (from.nil? || c.clock >= from) && (to.nil? || c.clock <= to) }
+  end
+
+  # => [[minute, count, [[caller, count], ...]], ...] busiest minute first
+  def busiest_minutes(calls, top)
+    calls.group_by(&:minute).map do |minute, group|
+      by_caller = group.group_by(&:callers).transform_values(&:size).sort_by { |name, n| [-n, name] }
+      [minute, group.size, by_caller.first(3)]
+    end.sort_by { |minute, n, _| [-n, minute] }.first(top)
+  end
+
+  # => [[key, count], ...] biggest first
+  def totals(calls, &key)
+    calls.group_by(&key).transform_values(&:size).sort_by { |name, n| [-n, name] }
+  end
+
+  def render(calls, top:)
+    return "no calls in the journal\n" if calls.empty?
+
+    out = +"#{calls.size} calls, #{calls.first.time} .. #{calls.last.time}\n"
+    out << "\nbusiest minutes (UTC)\n"
+    busiest_minutes(calls, top).each do |minute, n, callers|
+      out << format("  %<m>s  %<n>4d  %<c>s\n", m: minute, n: n,
+                                                  c: callers.map { |name, k| "#{name} #{k}" }.join(', '))
+    end
+    out << "\nby caller\n"
+    totals(calls, &:callers).first(top).each { |name, n| out << format("  %<n>6d  %<name>s\n", n: n, name: name) }
+    out << "\nby command\n"
+    totals(calls, &:command).first(top).each { |name, n| out << format("  %<n>6d  %<name>s\n", n: n, name: name) }
+    out << "\nby working directory\n"
+    totals(calls, &:cwd).first(top).each { |name, n| out << format("  %<n>6d  %<name>s\n", n: n, name: name) }
+    out
+  end
+
+  def run(argv, out: $stdout)
+    opts = { dir: ENV.fetch('GH_CALL_LOG_DIR') { File.join(Dir.home, '.local/state/gh-calls') }, top: 10 }
+    OptionParser.new do |o|
+      o.on('--dir DIR') { |v| opts[:dir] = v }
+      o.on('--date DATE') { |v| opts[:date] = v }
+      o.on('--from HH:MM') { |v| opts[:from] = v }
+      o.on('--to HH:MM') { |v| opts[:to] = v }
+      o.on('--top N', Integer) { |v| opts[:top] = v }
+    end.parse!(argv)
+
+    unless Dir.exist?(opts[:dir])
+      warn "no journal at #{opts[:dir]} - create the directory to start it"
+      return 1
+    end
+    out.print render(within(read(opts[:dir], opts[:date]), opts[:from], opts[:to]), top: opts[:top])
+    0
+  end
+end
+
+exit GhCallsReport.run(ARGV) if $PROGRAM_NAME == __FILE__

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# gh wrapper: the opencode-native harness sets XDG_CONFIG_HOME to a fresh,
+# empty directory per run, so gh looks for $XDG_CONFIG_HOME/gh/hosts.yml,
+# finds nothing and reports "not logged in" even though the real login lives
+# at ~/.config/gh. Point GH_CONFIG_DIR at it instead, then run the real gh.
+#
+# Call journal (agents-backlog#1746): GitHub's secondary rate limit is shared
+# by every session on the account and no log says who spends it. While the
+# directory ${GH_CALL_LOG_DIR:-~/.local/state/gh-calls} exists, each call
+# appends one tab-separated line to <dir>/<UTC date>.tsv:
+#   time  pid  caller (ancestor process names)  cwd  command
+# The command is only the subcommand words, or `api <endpoint>` without its
+# query string - never flag values, so no token or query text lands in the
+# file. Remove the directory to switch the journal off; read it with
+# gh-calls-report. A journal failure never changes what gh does.
+set -euo pipefail
+
+if [[ -z "${GH_CONFIG_DIR:-}" && -d "$HOME/.config/gh" ]]; then
+  export GH_CONFIG_DIR="$HOME/.config/gh"
+fi
+
+# The command as the journal records it: the endpoint of `gh api`, otherwise
+# the first two words that are not flags.
+journal_command() {
+  local words=() arg
+  if [[ "${1:-}" == api && -n "${2:-}" && "$2" != -* ]]; then
+    printf 'api %s' "${2%%\?*}"
+    return
+  fi
+  for arg in "$@"; do
+    [[ "$arg" == -* ]] && continue
+    words+=("$arg")
+    ((${#words[@]} == 2)) && break
+  done
+  printf '%s' "${words[*]:-}"
+}
+
+# Names of the three nearest ancestors, parent first, read from /proc with
+# builtins only - the journal must cost a call microseconds, not forks.
+journal_callers() {
+  local pid="$PPID" names=() comm stat rest depth
+  for depth in 1 2 3; do
+    [[ -r "/proc/$pid/comm" ]] || break
+    read -r comm <"/proc/$pid/comm" || break
+    names+=("$comm")
+    read -r stat <"/proc/$pid/stat" || break
+    rest="${stat##*) }" # after "(comm)": state ppid ...
+    rest="${rest#* }"
+    pid="${rest%% *}"
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || break
+  done
+  local IFS='<'
+  printf '%s' "${names[*]:-}"
+}
+
+journal_write() {
+  local dir="${GH_CALL_LOG_DIR:-$HOME/.local/state/gh-calls}"
+  [[ -d "$dir" ]] || return 0
+  local now="$EPOCHREALTIME" secs micros stamp
+  secs="${now%.*}"
+  micros="${now#*.}"
+  printf -v stamp '%(%Y-%m-%dT%H:%M:%S)T.%sZ' "$secs" "${micros:0:3}"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$stamp" "$$" "$(journal_callers)" "$PWD" \
+    "$(journal_command "$@")" >>"$dir/${stamp%%T*}.tsv"
+}
+
+self_dir="$HOME/.local/bin"
+found=""
+IFS=: read -ra parts <<<"${PATH:-}"
+for dir in "${parts[@]}"; do
+  [[ -z "$dir" || "$dir" == "$self_dir" ]] && continue
+  if [[ -x "$dir/gh" ]]; then
+    found="$dir/gh"
+    break
+  fi
+done
+
+if [[ -z "$found" ]]; then
+  echo "gh wrapper: real gh not found on PATH" >&2
+  exit 127
+fi
+
+TZ=UTC journal_write "$@" 2>/dev/null || true
+
+exec "$found" "$@"
