@@ -53,6 +53,18 @@ journal() {
   [ -f "${LOG_DIR}/${line:0:10}.tsv" ]
 }
 
+@test "journals in UTC whatever TZ the caller has" {
+  mkdir -p "${LOG_DIR}"
+  before="$(date -u +%Y-%m-%dT%H:%M)"
+
+  run env TZ=Pacific/Kiritimati bash "${WRAPPER}" pr list
+
+  [ "$status" -eq 0 ]
+  after="$(date -u +%Y-%m-%dT%H:%M)"
+  stamp="$(journal | cut -f1)"
+  [[ "${stamp:0:16}" == "${before}" || "${stamp:0:16}" == "${after}" ]]
+}
+
 @test "gh api journals the endpoint without its query string or field values" {
   mkdir -p "${LOG_DIR}"
 

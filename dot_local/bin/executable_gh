@@ -57,8 +57,8 @@ journal_write() {
   local dir="${GH_CALL_LOG_DIR:-$HOME/.local/state/gh-calls}"
   [[ -d "$dir" ]] || return 0
   local now="$EPOCHREALTIME" secs micros stamp
-  secs="${now%.*}"
-  micros="${now#*.}"
+  secs="${now%%[.,]*}" # a locale may print the decimal separator as a comma
+  micros="${now##*[.,]}"
   printf -v stamp '%(%Y-%m-%dT%H:%M:%S)T.%sZ' "$secs" "${micros:0:3}"
   printf '%s\t%s\t%s\t%s\t%s\n' "$stamp" "$$" "$(journal_callers)" "$PWD" \
     "$(journal_command "$@")" >>"$dir/${stamp%%T*}.tsv"
