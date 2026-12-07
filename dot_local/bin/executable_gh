@@ -236,10 +236,15 @@ govern_quota() {
   local arg prev=""
   for arg in "$@"; do
     case "$arg" in
-    --help | -h) return 0 ;;
+    --help | --help=* | -h) return 0 ;;
     --hostname=*) [[ "${arg#--hostname=}" == github.com ]] || return 0 ;;
+    --repo=*/*/*) [[ "${arg#--repo=}" == github.com/* ]] || return 0 ;;
+    -R*/*/*) [[ "${arg#-R}" == github.com/* ]] || return 0 ;;
     esac
     [[ "$prev" == --hostname && "$arg" != github.com ]] && return 0
+    if [[ "$prev" == -R || "$prev" == --repo ]] && [[ "$arg" == */*/* && "$arg" != github.com/* ]]; then
+      return 0
+    fi
     prev="$arg"
   done
   local bucket snapshot remaining reset class need now wait
@@ -282,6 +287,7 @@ serve_auth_status() {
   [[ "${GH_QUOTA_OFF:-}" == 1 ]] && return 1
   [[ "${1:-}" == auth && "${2:-}" == status ]] || return 1
   [[ -t 1 || -t 2 ]] && return 1
+  [[ -n "${GH_FORCE_TTY:-}${CLICOLOR_FORCE:-}" ]] && return 1
   local arg expect_host=""
   for arg in "${@:3}"; do
     if [[ -n "$expect_host" ]]; then
@@ -306,11 +312,14 @@ serve_auth_status() {
   now="$(now_epoch)"
   if [[ -r "$entry.meta" ]]; then
     read -r fetched code gen <"$entry.meta" || true
+    local ttl="${GH_AUTH_STATUS_TTL:-600}"
+    ((ttl > 86400)) && ttl=86400
     if [[ -n "${gen:-}" && -r "$dir/$gen.out" && -r "$dir/$gen.err" ]] &&
-      ((now - ${fetched:-0} < ${GH_AUTH_STATUS_TTL:-600})); then
-      cat "$dir/$gen.out"
-      cat "$dir/$gen.err" >&2
-      exit "${code:-0}"
+      ((now - ${fetched:-0} < ttl)); then
+      if cat "$dir/$gen.out" 2>/dev/null; then
+        cat "$dir/$gen.err" >&2 2>/dev/null || true
+        exit "${code:-0}"
+      fi
     fi
   fi
   gen="$key.$now.$$"
@@ -332,8 +341,9 @@ serve_auth_status() {
   else
     rm -f "$dir/$gen.out" "$dir/$gen.err"
   fi
-  # Generations nobody can be reading any more.
-  find "$dir" -maxdepth 1 -type f -mmin +$((${GH_AUTH_STATUS_TTL:-600} / 60 + 2)) -delete 2>/dev/null || true
+  # Generations nobody can be reading any more: older than the longest TTL
+  # a caller may set (a day), whatever this caller's TTL is.
+  find "$dir" -maxdepth 1 -type f -mmin +1500 -delete 2>/dev/null || true
   exit "$code"
 }
 

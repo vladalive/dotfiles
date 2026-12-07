@@ -345,3 +345,48 @@ printf "gh:%s\n" "$@"'
   [ "$status" -eq 0 ]
   [ $(($(date +%s) - start)) -lt 10 ]
 }
+
+@test "forced colour is never cached" {
+  GH_FORCE_TTY=80 bash "${WRAPPER}" auth status >/dev/null 2>&1
+  GH_FORCE_TTY=80 bash "${WRAPPER}" auth status >/dev/null 2>&1
+  CLICOLOR_FORCE=1 bash "${WRAPPER}" auth status >/dev/null 2>&1
+
+  [ "$(calls_of '^auth status')" -eq 3 ]
+}
+
+@test "a generation that vanished under a reader falls back to the real gh" {
+  bash "${WRAPPER}" auth status >/dev/null 2>&1
+  rm -f "${SANDBOX}"/.cache/gh-wrapper/auth-status/*.out
+
+  run bash "${WRAPPER}" auth status
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"gh:auth"* ]]
+  [ "$(calls_of '^auth status')" -eq 2 ]
+}
+
+@test "a short TTL caller does not prune what others still read" {
+  bash "${WRAPPER}" auth status >/dev/null 2>&1
+  touch -d '-10 minutes' "${SANDBOX}"/.cache/gh-wrapper/auth-status/*
+
+  GH_AUTH_STATUS_TTL=0 bash "${WRAPPER}" auth status >/dev/null 2>&1
+  run env GH_AUTH_STATUS_TTL=3600 bash "${WRAPPER}" auth status
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"gh:auth"* ]]
+}
+
+@test "--help=true and a repo on another host are not governed" {
+  rate 0 0
+
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr view --help=true
+  [ "$status" -eq 0 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr diff 1 -R ghe.example.test/o/r
+  [ "$status" -eq 0 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr diff 1 --repo=ghe.example.test/o/r
+  [ "$status" -eq 0 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr diff 1 -R github.com/o/r
+  [ "$status" -eq 1 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr diff 1 -R o/r
+  [ "$status" -eq 1 ]
+}
