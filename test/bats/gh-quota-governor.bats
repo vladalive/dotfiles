@@ -390,3 +390,14 @@ printf "gh:%s\n" "$@"'
   run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr diff 1 -R o/r
   [ "$status" -eq 1 ]
 }
+
+@test "--help=false and -R=github.com/o/r stay governed" {
+  rate 1000 4000
+
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" api user --help=false
+  [ "$status" -eq 1 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr diff 1 -R=github.com/o/r
+  [ "$status" -eq 1 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr diff 1 -R=ghe.example.test/o/r
+  [ "$status" -eq 0 ]
+}

@@ -236,9 +236,10 @@ govern_quota() {
   local arg prev=""
   for arg in "$@"; do
     case "$arg" in
-    --help | --help=* | -h) return 0 ;;
+    --help | --help=true | -h) return 0 ;;
     --hostname=*) [[ "${arg#--hostname=}" == github.com ]] || return 0 ;;
     --repo=*/*/*) [[ "${arg#--repo=}" == github.com/* ]] || return 0 ;;
+    -R=*/*/*) [[ "${arg#-R=}" == github.com/* ]] || return 0 ;;
     -R*/*/*) [[ "${arg#-R}" == github.com/* ]] || return 0 ;;
     esac
     [[ "$prev" == --hostname && "$arg" != github.com ]] && return 0
