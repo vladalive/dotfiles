@@ -180,7 +180,7 @@ quota_bucket() {
 }
 
 token_key() {
-  local raw="${GH_TOKEN:-${GITHUB_TOKEN:-default}}|${GH_HOST:-}|${GH_CONFIG_DIR:-}"
+  local raw="${GH_TOKEN:-}|${GITHUB_TOKEN:-}|${GH_ENTERPRISE_TOKEN:-}|${GITHUB_ENTERPRISE_TOKEN:-}|${GH_HOST:-}|${GH_CONFIG_DIR:-}"
   printf '%s' "$raw" | sha256sum | cut -c1-16
 }
 
@@ -201,7 +201,7 @@ quota_snapshot() {
     # One refresher at a time; the others use the snapshot they have.
     if (
       flock -n 9 || exit 1
-      fresh="$("$found" api rate_limit --jq \
+      fresh="$(timeout "${GH_QUOTA_REFRESH_TIMEOUT:-5}" "$found" api rate_limit --hostname github.com --jq \
         '"\(.resources.core.remaining) \(.resources.core.reset) \(.resources.graphql.remaining) \(.resources.graphql.reset)"' 2>/dev/null)" || exit 1
       [[ "$fresh" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || exit 1
       printf '%s %s\n' "$now" "$fresh" >"$file.tmp.$$" && mv -f "$file.tmp.$$" "$file"
@@ -230,6 +230,18 @@ note_wait() {
 # Returns 1 when the call must not run (a refused host call).
 govern_quota() {
   [[ "${GH_QUOTA_OFF:-}" == 1 ]] && return 0
+  # The snapshot is github.com's: another host has its own quota, and help
+  # costs nothing.
+  [[ -z "${GH_HOST:-}" || "${GH_HOST}" == github.com ]] || return 0
+  local arg prev=""
+  for arg in "$@"; do
+    case "$arg" in
+    --help | -h) return 0 ;;
+    --hostname=*) [[ "${arg#--hostname=}" == github.com ]] || return 0 ;;
+    esac
+    [[ "$prev" == --hostname && "$arg" != github.com ]] && return 0
+    prev="$arg"
+  done
   local bucket snapshot remaining reset class need now wait
   bucket="$(quota_bucket "$@")"
   [[ -n "$bucket" ]] || return 0
@@ -260,43 +272,68 @@ govern_quota() {
 }
 
 # Serves `gh auth status` from cache. Returns 1 when it did not.
+# Only plain forms are cached - `auth status` with --json hosts, --active and
+# --hostname <host> - so no spelling of --show-token (-t, -at, -t=true) and
+# no template can put a token on disk. A terminal on either stream passes
+# through: people get gh's colours, and they do not call it 1 400 times an
+# hour. One entry is a generation of files named in its .meta, which is
+# replaced last and atomically, so a reader never mixes two invocations.
 serve_auth_status() {
   [[ "${GH_QUOTA_OFF:-}" == 1 ]] && return 1
   [[ "${1:-}" == auth && "${2:-}" == status ]] || return 1
-  local arg
-  for arg in "$@"; do
-    case "$arg" in -t | --show-token | --show-token=*) return 1 ;; esac
+  [[ -t 1 || -t 2 ]] && return 1
+  local arg expect_host=""
+  for arg in "${@:3}"; do
+    if [[ -n "$expect_host" ]]; then
+      expect_host=""
+      [[ "$arg" == -* ]] && return 1
+      continue
+    fi
+    case "$arg" in
+    --json | hosts | --json=hosts | --active | -a) ;;
+    --hostname) expect_host=1 ;;
+    --hostname=*) ;;
+    *) return 1 ;;
+    esac
   done
+  [[ -z "$expect_host" ]] || return 1
   local hosts="${GH_CONFIG_DIR:-$HOME/.config/gh}/hosts.yml" stamp key dir
   stamp="$(stat -c '%Y %s' "$hosts" 2>/dev/null || printf none)"
   key="$(printf '%s\0' "$@" "$stamp" "$(token_key)" | sha256sum | cut -c1-32)"
   dir="$cache_root/auth-status"
   mkdir -p "$dir" 2>/dev/null && [[ -w "$dir" ]] || return 1
-  local entry="$dir/$key" now fetched code
+  local entry="$dir/$key" now fetched code gen
   now="$(now_epoch)"
   if [[ -r "$entry.meta" ]]; then
-    read -r fetched code <"$entry.meta" || true
-    if ((now - ${fetched:-0} < ${GH_AUTH_STATUS_TTL:-600})); then
-      cat "$entry.out"
-      cat "$entry.err" >&2
+    read -r fetched code gen <"$entry.meta" || true
+    if [[ -n "${gen:-}" && -r "$dir/$gen.out" && -r "$dir/$gen.err" ]] &&
+      ((now - ${fetched:-0} < ${GH_AUTH_STATUS_TTL:-600})); then
+      cat "$dir/$gen.out"
+      cat "$dir/$gen.err" >&2
       exit "${code:-0}"
     fi
   fi
-  local tmp="$entry.tmp.$$"
+  gen="$key.$now.$$"
   set +e
-  "$found" "$@" >"$tmp.out" 2>"$tmp.err"
+  (umask "$caller_umask" && exec "$found" "$@") >"$dir/$gen.out" 2>"$dir/$gen.err"
   code=$?
   set -e
-  cat "$tmp.out"
-  cat "$tmp.err" >&2
-  # A failed check (network, expired login) is not cached: the next call asks again.
-  if ((code == 0)); then
-    mv -f "$tmp.out" "$entry.out"
-    mv -f "$tmp.err" "$entry.err"
-    printf '%s %s\n' "$now" "$code" >"$entry.meta"
+  cat "$dir/$gen.out"
+  cat "$dir/$gen.err" >&2
+  # Only a check that succeeded for every account is kept: a failure, or
+  # --json reporting a host it could not reach (exit 0, "state":"error"),
+  # is asked again next time.
+  local states ok
+  states="$(grep -o '"state": *"[a-z]*"' "$dir/$gen.out" | wc -l)"
+  ok="$(grep -o '"state": *"success"' "$dir/$gen.out" | wc -l)"
+  if ((code == 0 && states == ok)); then
+    printf '%s %s %s\n' "$now" "$code" "$gen" >"$entry.meta.$$" &&
+      mv -f "$entry.meta.$$" "$entry.meta"
   else
-    rm -f "$tmp.out" "$tmp.err"
+    rm -f "$dir/$gen.out" "$dir/$gen.err"
   fi
+  # Generations nobody can be reading any more.
+  find "$dir" -maxdepth 1 -type f -mmin +$((${GH_AUTH_STATUS_TTL:-600} / 60 + 2)) -delete 2>/dev/null || true
   exit "$code"
 }
 

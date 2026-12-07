@@ -21,6 +21,7 @@ if [ "$1 $2" = "api rate_limit" ]; then
   printf "%s\n" "$GH_STUB_RATE"
   exit 0
 fi
+[ -n "${GH_STUB_OUT:-}" ] && printf "%s\n" "$GH_STUB_OUT"
 printf "gh:%s\n" "$@"
 printf "umask:%s\n" "$(umask)"
 printf "err:%s\n" "$*" >&2
@@ -30,7 +31,7 @@ exit "${GH_STUB_EXIT:-0}"'
   printf 'github.com:\n  user: someone\n' >"${SANDBOX}/.config/gh/hosts.yml"
   export GH_CALL_LOG_DIR="${SANDBOX}/gh-calls"
   mkdir -p "${GH_CALL_LOG_DIR}"
-  unset GH_TOKEN GITHUB_TOKEN GH_QUOTA_CLASS GH_QUOTA_OFF GH_STUB_RATE GH_STUB_EXIT
+  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_STUB_OUT GH_QUOTA_CLASS GH_QUOTA_OFF GH_STUB_RATE GH_STUB_EXIT
   NOW="$(date +%s)"
 }
 
@@ -252,4 +253,95 @@ rate() {
 
   [ ! -e "${SLEEPS}" ]
   [ "$(calls_of '^api repos/a/b')" -eq 1 ]
+}
+
+@test "no spelling of --show-token is cached" {
+  for flags in "-t" "-at" "-t=true" "--show-token" "--show-token=true" "--json hosts -t=true"; do
+    # shellcheck disable=SC2086
+    bash "${WRAPPER}" auth status $flags >/dev/null 2>&1
+    # shellcheck disable=SC2086
+    bash "${WRAPPER}" auth status $flags >/dev/null 2>&1
+  done
+
+  [ "$(calls_of '^auth status')" -eq 12 ]
+  [ -z "$(ls "${SANDBOX}/.cache/gh-wrapper/auth-status" 2>/dev/null)" ]
+}
+
+@test "a template or jq filter on auth status is not cached" {
+  bash "${WRAPPER}" auth status --json hosts --jq . >/dev/null 2>&1
+  bash "${WRAPPER}" auth status --json hosts --jq . >/dev/null 2>&1
+
+  [ "$(calls_of '^auth status')" -eq 2 ]
+}
+
+@test "--hostname <host> and --active are cached" {
+  bash "${WRAPPER}" auth status --active --hostname github.com >/dev/null 2>&1
+  bash "${WRAPPER}" auth status --active --hostname github.com >/dev/null 2>&1
+
+  [ "$(calls_of '^auth status')" -eq 1 ]
+}
+
+@test "--json reporting a host in error is not cached, though gh exits 0" {
+  export GH_STUB_OUT='{"hosts":{"github.com":[{"state":"error","login":"a"},{"state":"success","login":"a"}]}}'
+  bash "${WRAPPER}" auth status --json hosts >/dev/null 2>&1
+  bash "${WRAPPER}" auth status --json hosts >/dev/null 2>&1
+
+  [ "$(calls_of '^auth status')" -eq 2 ]
+}
+
+@test "--json with every host in success is cached" {
+  export GH_STUB_OUT='{"hosts":{"github.com":[{"state":"success","login":"a"},{"state": "success","login":"a"}]}}'
+  bash "${WRAPPER}" auth status --json hosts >/dev/null 2>&1
+  run bash "${WRAPPER}" auth status --json hosts
+
+  [ "$(calls_of '^auth status')" -eq 1 ]
+  [[ "$output" == *'"login":"a"'* ]]
+}
+
+@test "a different enterprise token asks again" {
+  GH_ENTERPRISE_TOKEN=one bash "${WRAPPER}" auth status >/dev/null 2>&1
+  GH_ENTERPRISE_TOKEN=two bash "${WRAPPER}" auth status >/dev/null 2>&1
+
+  [ "$(calls_of '^auth status')" -eq 2 ]
+}
+
+@test "the real gh behind a cache miss runs with the caller's umask" {
+  run sh -c "umask 022; bash '${WRAPPER}' auth status"
+
+  [[ "$output" == *"umask:0022"* ]]
+}
+
+@test "help is never governed" {
+  rate 0 0
+
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr view --help
+  [ "$status" -eq 0 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" api -h
+  [ "$status" -eq 0 ]
+}
+
+@test "another GitHub host is not judged by github.com's quota" {
+  rate 0 0
+
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" api --hostname ghe.example.test user
+  [ "$status" -eq 0 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" api --hostname=ghe.example.test user
+  [ "$status" -eq 0 ]
+  run env GH_HOST=ghe.example.test GH_QUOTA_CLASS=host bash "${WRAPPER}" api user
+  [ "$status" -eq 0 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" api --hostname github.com user
+  [ "$status" -eq 1 ]
+}
+
+@test "a hung rate_limit read does not hold the call" {
+  stub_command gh '
+printf "%s\n" "$*" >>"'"${CALLS}"'"
+if [ "$1 $2" = "api rate_limit" ]; then exec /bin/sleep 30; fi
+printf "gh:%s\n" "$@"'
+
+  start=$(date +%s)
+  run env GH_QUOTA_REFRESH_TIMEOUT=1 GH_QUOTA_CLASS=host bash "${WRAPPER}" api repos/a/b
+
+  [ "$status" -eq 0 ]
+  [ $(($(date +%s) - start)) -lt 10 ]
 }
