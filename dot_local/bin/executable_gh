@@ -13,6 +13,28 @@
 # query string - never flag values, so no token or query text lands in the
 # file. Remove the directory to switch the journal off; read it with
 # gh-calls-report. A journal failure never changes what gh does.
+#
+# REST quota governor (agents-backlog#2054): every session on the host shares
+# one 5000/hour REST bucket, and running out stalls everybody.
+# - `gh auth status` costs two REST requests here (one per stored token) and
+#   Omnigent's host runs it before every PR refresh, ~19k times a day. Its
+#   answer is cached for GH_AUTH_STATUS_TTL seconds (600), keyed by the
+#   arguments, the token in the environment and hosts.yml's mtime and size.
+#   `--show-token` is never cached.
+# - Before a call that spends quota the governor reads what is left of its
+#   bucket (core or graphql) from `gh api rate_limit`, which spends none,
+#   at most every GH_QUOTA_REFRESH seconds (30) for all callers together.
+#   Background callers - Omnigent's host process, anything under dagu or
+#   cron, or GH_QUOTA_CLASS=background - may not dip into the last
+#   GH_QUOTA_RESERVE requests (1500): that reserve is for agents in a
+#   conversation and for people. Below GH_QUOTA_FLOOR (50) everyone waits.
+# - Waiting means sleeping until the bucket resets, at most GH_QUOTA_MAX_WAIT
+#   seconds (3600), with a note on stderr - one blocking call instead of a
+#   failed one. Omnigent's host kills a gh that runs too long, so it is told
+#   no at once (exit 1, GitHub's own message) instead of left sleeping.
+#   Each wait or refusal is a line in <journal dir>/waits-<UTC date>.log.
+# GH_QUOTA_OFF=1 turns the governor and the cache off. A governor failure
+# never stops a call.
 set -euo pipefail
 
 if [[ -z "${GH_CONFIG_DIR:-}" && -d "$HOME/.config/gh" ]]; then
@@ -81,5 +103,211 @@ if [[ -z "$found" ]]; then
 fi
 
 TZ=UTC journal_write "$@" 2>/dev/null || true
+
+# --- REST quota governor -------------------------------------------------
+
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/gh-wrapper"
+
+now_epoch() {
+  printf '%(%s)T' -1
+}
+
+# Every ancestor process name, nearest first, separated by spaces.
+ancestor_names() {
+  local pid="$PPID" comm stat rest depth out=""
+  for ((depth = 0; depth < 12; depth++)); do
+    [[ -r "/proc/$pid/comm" ]] || break
+    read -r comm <"/proc/$pid/comm" || break
+    out+=" $comm"
+    read -r stat <"/proc/$pid/stat" || break
+    rest="${stat##*) }"
+    rest="${rest#* }"
+    pid="${rest%% *}"
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || break
+  done
+  printf '%s ' "$out"
+}
+
+# interactive, background, or host (Omnigent's host process: refused, never
+# left sleeping, because it kills a gh that outlives its timeout).
+caller_class() {
+  case "${GH_QUOTA_CLASS:-}" in
+  background | interactive | host)
+    printf '%s' "$GH_QUOTA_CLASS"
+    return
+    ;;
+  esac
+  local names
+  names="$(ancestor_names)"
+  if [[ "$names" == " omnigent "* ]]; then
+    printf host
+  elif [[ "$names" =~ \ (dagu|cron|crond|anacron)\  ]]; then
+    printf background
+  else
+    printf interactive
+  fi
+}
+
+# core, graphql, or nothing for a call that spends no quota.
+quota_bucket() {
+  local first="${1:-}" second="${2:-}"
+  case "$first" in
+  "" | auth | config | alias | completion | help | version | extension | --version | --help | -h) return ;;
+  api)
+    local arg
+    for arg in "${@:2}"; do
+      case "$arg" in
+      graphql)
+        printf graphql
+        return
+        ;;
+      rate_limit | /rate_limit)
+        return
+        ;;
+      esac
+    done
+    printf core
+    ;;
+  pr)
+    case "$second" in
+    diff | checkout) printf core ;;
+    *) printf graphql ;;
+    esac
+    ;;
+  issue | repo | project | label) printf graphql ;;
+  *) printf core ;;
+  esac
+}
+
+token_key() {
+  local raw="${GH_TOKEN:-${GITHUB_TOKEN:-default}}|${GH_HOST:-}|${GH_CONFIG_DIR:-}"
+  printf '%s' "$raw" | sha256sum | cut -c1-16
+}
+
+# Prints "<remaining> <reset epoch>" for the bucket, refreshing the shared
+# snapshot when it is older than GH_QUOTA_REFRESH. Prints nothing when the
+# numbers are unknown.
+quota_snapshot() {
+  local bucket="$1" dir file now age line fetched
+  dir="$cache_root/quota"
+  file="$dir/$(token_key)"
+  now="$(now_epoch)"
+  mkdir -p "$dir" 2>/dev/null && [[ -w "$dir" ]] || return 0
+  if [[ -r "$file" ]]; then
+    read -r fetched line <"$file" || true
+  fi
+  age=$((now - ${fetched:-0}))
+  if ((age >= ${GH_QUOTA_REFRESH:-30})); then
+    # One refresher at a time; the others use the snapshot they have.
+    if (
+      flock -n 9 || exit 1
+      fresh="$("$found" api rate_limit --jq \
+        '"\(.resources.core.remaining) \(.resources.core.reset) \(.resources.graphql.remaining) \(.resources.graphql.reset)"' 2>/dev/null)" || exit 1
+      [[ "$fresh" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || exit 1
+      printf '%s %s\n' "$now" "$fresh" >"$file.tmp.$$" && mv -f "$file.tmp.$$" "$file"
+    ) 9>"$file.lock"; then
+      read -r fetched line <"$file" || true
+    fi
+  fi
+  [[ -n "${line:-}" ]] || return 0
+  local core_rem core_reset gql_rem gql_reset
+  read -r core_rem core_reset gql_rem gql_reset <<<"$line"
+  if [[ "$bucket" == graphql ]]; then
+    printf '%s %s' "$gql_rem" "$gql_reset"
+  else
+    printf '%s %s' "$core_rem" "$core_reset"
+  fi
+}
+
+note_wait() {
+  local dir="${GH_CALL_LOG_DIR:-$HOME/.local/state/gh-calls}" stamp
+  [[ -d "$dir" ]] || return 0
+  printf -v stamp '%(%Y-%m-%dT%H:%M:%S)T' -1
+  printf '%sZ\t%s\t%s\t%s\t%s\n' "$stamp" "$$" "$1" "$PWD" "$2" \
+    >>"$dir/waits-${stamp%%T*}.log"
+}
+
+# Returns 1 when the call must not run (a refused host call).
+govern_quota() {
+  [[ "${GH_QUOTA_OFF:-}" == 1 ]] && return 0
+  local bucket snapshot remaining reset class need now wait
+  bucket="$(quota_bucket "$@")"
+  [[ -n "$bucket" ]] || return 0
+  snapshot="$(quota_snapshot "$bucket")" || return 0
+  [[ -n "$snapshot" ]] || return 0
+  read -r remaining reset <<<"$snapshot"
+  class="$(caller_class)"
+  need="${GH_QUOTA_FLOOR:-50}"
+  [[ "$class" != interactive ]] && need="${GH_QUOTA_RESERVE:-1500}"
+  ((remaining >= need)) && return 0
+  now="$(now_epoch)"
+  wait=$((reset - now + 1))
+  ((wait > 0)) || return 0
+  if [[ "$class" == host ]]; then
+    note_wait "$class" "refused $bucket remaining=$remaining reset_in=${wait}s"
+    printf 'API rate limit exceeded: gh wrapper keeps the last %s %s requests for interactive callers; resets in %ss\n' \
+      "$need" "$bucket" "$wait" >&2
+    return 1
+  fi
+  ((wait > ${GH_QUOTA_MAX_WAIT:-3600})) && wait="${GH_QUOTA_MAX_WAIT:-3600}"
+  note_wait "$class" "waited $bucket remaining=$remaining ${wait}s"
+  printf 'gh wrapper: %s quota at %s (%s caller), waiting %ss for the reset\n' \
+    "$bucket" "$remaining" "$class" "$wait" >&2
+  sleep "$wait"
+  # The snapshot is stale now; the next call refreshes it.
+  rm -f "$cache_root/quota/$(token_key)" 2>/dev/null || true
+  return 0
+}
+
+# Serves `gh auth status` from cache. Returns 1 when it did not.
+serve_auth_status() {
+  [[ "${GH_QUOTA_OFF:-}" == 1 ]] && return 1
+  [[ "${1:-}" == auth && "${2:-}" == status ]] || return 1
+  local arg
+  for arg in "$@"; do
+    case "$arg" in -t | --show-token | --show-token=*) return 1 ;; esac
+  done
+  local hosts="${GH_CONFIG_DIR:-$HOME/.config/gh}/hosts.yml" stamp key dir
+  stamp="$(stat -c '%Y %s' "$hosts" 2>/dev/null || printf none)"
+  key="$(printf '%s\0' "$@" "$stamp" "$(token_key)" | sha256sum | cut -c1-32)"
+  dir="$cache_root/auth-status"
+  mkdir -p "$dir" 2>/dev/null && [[ -w "$dir" ]] || return 1
+  local entry="$dir/$key" now fetched code
+  now="$(now_epoch)"
+  if [[ -r "$entry.meta" ]]; then
+    read -r fetched code <"$entry.meta" || true
+    if ((now - ${fetched:-0} < ${GH_AUTH_STATUS_TTL:-600})); then
+      cat "$entry.out"
+      cat "$entry.err" >&2
+      exit "${code:-0}"
+    fi
+  fi
+  local tmp="$entry.tmp.$$"
+  set +e
+  "$found" "$@" >"$tmp.out" 2>"$tmp.err"
+  code=$?
+  set -e
+  cat "$tmp.out"
+  cat "$tmp.err" >&2
+  # A failed check (network, expired login) is not cached: the next call asks again.
+  if ((code == 0)); then
+    mv -f "$tmp.out" "$entry.out"
+    mv -f "$tmp.err" "$entry.err"
+    printf '%s %s\n' "$now" "$code" >"$entry.meta"
+  else
+    rm -f "$tmp.out" "$tmp.err"
+  fi
+  exit "$code"
+}
+
+# The cache holds account names: private to the user. The real gh runs with
+# the caller's umask again - `gh pr checkout` writes the user's files.
+caller_umask="$(umask)"
+umask 077
+serve_auth_status "$@" || true
+if ! govern_quota "$@"; then
+  exit 1
+fi
+umask "$caller_umask"
 
 exec "$found" "$@"
