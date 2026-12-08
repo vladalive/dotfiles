@@ -95,3 +95,31 @@ journal() {
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = gh:pr ]
 }
+
+@test "gh api journals the endpoint that follows --hostname and other flags" {
+  mkdir -p "${LOG_DIR}"
+
+  run bash "${WRAPPER}" api --hostname github.com -H 'Accept: x' repos/a/b/pulls/1 --jq .user
+
+  [ "$status" -eq 0 ]
+  [[ "$(journal)" == *$'\t'"api repos/a/b/pulls/1" ]]
+}
+
+@test "gh api --hostname graphql journals as graphql" {
+  mkdir -p "${LOG_DIR}"
+
+  run bash "${WRAPPER}" api --hostname github.com graphql --cache 30s -f query=SECRET
+
+  [[ "$(journal)" == *$'\t'"api graphql" ]]
+  ! journal | grep -q SECRET
+}
+
+@test "gh api --paginate is marked, wherever the flag stands" {
+  mkdir -p "${LOG_DIR}"
+
+  run bash "${WRAPPER}" api --paginate --slurp 'repos/a/b/issues?state=all&per_page=100'
+  run bash "${WRAPPER}" api 'repos/a/b/issues/1/comments?per_page=100' --hostname github.com --paginate
+
+  [[ "$(journal | sed -n 1p)" == *$'\t'"api repos/a/b/issues +paginate" ]]
+  [[ "$(journal | sed -n 2p)" == *$'\t'"api repos/a/b/issues/1/comments +paginate" ]]
+}
