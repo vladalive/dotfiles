@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# gh-wrapper-link: point Homebrew's bin/gh at the ~/.local/bin/gh wrapper.
+#
+# Many systemd user services set their own PATH with Homebrew before
+# ~/.local/bin, so they ran the real gh past the wrapper: no auth-status
+# cache, no REST reserve, no journal (agents-backlog#2054). With the link
+# every PATH order reaches the wrapper, which then runs Homebrew's
+# opt/gh/bin/gh. `brew upgrade gh` puts the original link back; host-upkeep
+# runs this after every brew upgrade.
+#
+#   gh-wrapper-link           make the link (idempotent)
+#   gh-wrapper-link --check   exit 1 when the link is missing
+#
+# GH_WRAPPER_BREW_PREFIX overrides the Homebrew prefix (tests).
+set -euo pipefail
+
+prefix="${GH_WRAPPER_BREW_PREFIX:-/home/linuxbrew/.linuxbrew}"
+wrapper="$HOME/.local/bin/gh"
+link="$prefix/bin/gh"
+real="$prefix/opt/gh/bin/gh"
+
+linked() {
+  [[ -L "$link" && "$(readlink -f "$link")" == "$(readlink -f "$wrapper")" ]]
+}
+
+if [[ "${1:-}" == --check ]]; then
+  if linked; then
+    echo "gh-wrapper-link: $link -> $wrapper"
+    exit 0
+  fi
+  echo "gh-wrapper-link: $link does not point at $wrapper" >&2
+  exit 1
+fi
+
+[[ -x "$wrapper" ]] || {
+  echo "gh-wrapper-link: no wrapper at $wrapper" >&2
+  exit 1
+}
+[[ -x "$real" ]] || {
+  echo "gh-wrapper-link: no Homebrew gh at $real; nothing to link" >&2
+  exit 1
+}
+linked && exit 0
+ln -sfn "$wrapper" "$link.wrapper-link.$$"
+mv -Tf "$link.wrapper-link.$$" "$link"
+echo "gh-wrapper-link: $link -> $wrapper"

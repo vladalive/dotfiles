@@ -103,15 +103,27 @@ journal_write() {
     "$(journal_command "$@")" >>"$dir/${stamp%%T*}.tsv"
 }
 
+# The real gh is the first one on PATH that is not this script. Homebrew's
+# bin/gh may itself be a link to this script (gh-wrapper-link), so services
+# whose PATH puts Homebrew before ~/.local/bin still pass through here; then
+# the real gh is Homebrew's opt/gh/bin/gh, which brew keeps on the current
+# version.
 self_dir="$HOME/.local/bin"
+self_real=""
 found=""
 IFS=: read -ra parts <<<"${PATH:-}"
 for dir in "${parts[@]}"; do
   [[ -z "$dir" || "$dir" == "$self_dir" ]] && continue
-  if [[ -x "$dir/gh" ]]; then
-    found="$dir/gh"
-    break
+  [[ -x "$dir/gh" ]] || continue
+  if [[ -L "$dir/gh" ]]; then
+    [[ -n "$self_real" ]] || self_real="$(readlink -f "${BASH_SOURCE[0]}")"
+    if [[ "$(readlink -f "$dir/gh")" == "$self_real" ]]; then
+      [[ -x "$dir/../opt/gh/bin/gh" ]] && found="$dir/../opt/gh/bin/gh" && break
+      continue
+    fi
   fi
+  found="$dir/gh"
+  break
 done
 
 if [[ -z "$found" ]]; then
