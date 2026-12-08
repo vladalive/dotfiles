@@ -45,8 +45,25 @@ fi
 # the first two words that are not flags.
 journal_command() {
   local words=() arg
-  if [[ "${1:-}" == api && -n "${2:-}" && "$2" != -* ]]; then
-    printf 'api %s' "${2%%\?*}"
+  if [[ "${1:-}" == api ]]; then
+    # The endpoint is the first word that is neither a flag nor a flag's
+    # value, wherever --hostname and friends put it. --paginate is marked:
+    # one call then spends one request per page.
+    local endpoint="" paginate="" skip=""
+    for arg in "${@:2}"; do
+      if [[ -n "$skip" ]]; then
+        skip=""
+        continue
+      fi
+      case "$arg" in
+      --paginate) paginate=" +paginate" ;;
+      --hostname | -H | --header | -f | --raw-field | -F | --field | -X | --method | \
+        -q | --jq | -t | --template | --input | --cache | -p | --preview) skip=1 ;;
+      -*) ;;
+      *) [[ -z "$endpoint" ]] && endpoint="$arg" ;;
+      esac
+    done
+    printf 'api %s%s' "${endpoint%%\?*}" "$paginate"
     return
   fi
   for arg in "$@"; do
