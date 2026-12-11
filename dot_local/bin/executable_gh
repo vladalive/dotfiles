@@ -22,8 +22,13 @@
 #   arguments, the token in the environment and hosts.yml's mtime and size.
 #   `--show-token` is never cached.
 # - Before a call that spends quota the governor reads what is left of its
-#   bucket (core or graphql) from `gh api rate_limit`, which spends none,
-#   at most every GH_QUOTA_REFRESH seconds (30) for all callers together.
+#   bucket at most every GH_QUOTA_REFRESH seconds (30) for all callers
+#   together: core from `gh api rate_limit`, graphql from the X-RateLimit-*
+#   headers of a `{rateLimit{remaining}}` query. Neither spends quota.
+#   rate_limit's graphql numbers are not used: since 2026-12-09 they have
+#   under-reported GraphQL use (used=107 beside rateLimit's used=1360 in the
+#   same minute), so the governor never saw the bucket run out. The headers
+#   come back on an error answer too, an exhausted bucket's included.
 #   Background callers - Omnigent's host process, anything under dagu or
 #   cron, or GH_QUOTA_CLASS=background - may not dip into the last
 #   GH_QUOTA_RESERVE requests (1500): that reserve is for agents in a
@@ -213,6 +218,32 @@ token_key() {
   printf '%s' "$raw" | sha256sum | cut -c1-16
 }
 
+# Prints "<remaining> <reset epoch>" of the graphql bucket, read from the
+# response headers of a query that asks only for rateLimit (GitHub charges
+# nothing for it), or "- -" when they cannot be read.
+graphql_quota() {
+  local out line name value remaining="" reset="" resource=""
+  out="$(timeout "${GH_QUOTA_REFRESH_TIMEOUT:-5}" "$found" api graphql --include --hostname github.com \
+    -f query='{rateLimit{remaining}}' 2>/dev/null)" || true
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ -z "$line" ]] && break # the headers end at the first blank line
+    name="${line%%:*}"
+    value="${line#*:}"
+    value="${value// /}"
+    case "${name,,}" in
+    x-ratelimit-remaining) remaining="$value" ;;
+    x-ratelimit-reset) reset="$value" ;;
+    x-ratelimit-resource) resource="$value" ;;
+    esac
+  done <<<"$out"
+  if [[ "$remaining" =~ ^[0-9]+$ && "$reset" =~ ^[0-9]+$ && "${resource:-graphql}" == graphql ]]; then
+    printf '%s %s' "$remaining" "$reset"
+  else
+    printf -- '- -'
+  fi
+}
+
 # Prints "<remaining> <reset epoch>" for the bucket, refreshing the shared
 # snapshot when it is older than GH_QUOTA_REFRESH. Prints nothing when the
 # numbers are unknown.
@@ -227,25 +258,30 @@ quota_snapshot() {
   fi
   age=$((now - ${fetched:-0}))
   if ((age >= ${GH_QUOTA_REFRESH:-30})); then
-    # One refresher at a time; the others use the snapshot they have.
+    # One refresher at a time; the others use the snapshot they have. A
+    # bucket that could not be read is "- -" and governs nothing.
     if (
       flock -n 9 || exit 1
-      fresh="$(timeout "${GH_QUOTA_REFRESH_TIMEOUT:-5}" "$found" api rate_limit --hostname github.com --jq \
-        '"\(.resources.core.remaining) \(.resources.core.reset) \(.resources.graphql.remaining) \(.resources.graphql.reset)"' 2>/dev/null)" || exit 1
-      [[ "$fresh" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || exit 1
-      printf '%s %s\n' "$now" "$fresh" >"$file.tmp.$$" && mv -f "$file.tmp.$$" "$file"
+      core="$(timeout "${GH_QUOTA_REFRESH_TIMEOUT:-5}" "$found" api rate_limit --hostname github.com --jq \
+        '"\(.resources.core.remaining) \(.resources.core.reset)"' 2>/dev/null)" || core=""
+      [[ "$core" =~ ^[0-9]+\ [0-9]+$ ]] || core="- -"
+      graphql="$(graphql_quota)"
+      [[ "$core $graphql" != "- - - -" ]] || exit 1
+      printf '%s %s %s\n' "$now" "$core" "$graphql" >"$file.tmp.$$" && mv -f "$file.tmp.$$" "$file"
     ) 9>"$file.lock"; then
       read -r fetched line <"$file" || true
     fi
   fi
   [[ -n "${line:-}" ]] || return 0
-  local core_rem core_reset gql_rem gql_reset
+  local core_rem core_reset gql_rem gql_reset rem reset
   read -r core_rem core_reset gql_rem gql_reset <<<"$line"
   if [[ "$bucket" == graphql ]]; then
-    printf '%s %s' "$gql_rem" "$gql_reset"
+    rem="$gql_rem" reset="$gql_reset"
   else
-    printf '%s %s' "$core_rem" "$core_reset"
+    rem="$core_rem" reset="$core_reset"
   fi
+  [[ "$rem" =~ ^[0-9]+$ && "$reset" =~ ^[0-9]+$ ]] || return 0
+  printf '%s %s' "$rem" "$reset"
 }
 
 note_wait() {
