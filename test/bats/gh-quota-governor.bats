@@ -11,15 +11,26 @@ setup() {
   CALLS="${SANDBOX}/calls"
   SLEEPS="${SANDBOX}/sleeps"
   : >"${CALLS}"
-  # The real gh. `api rate_limit` prints GH_STUB_RATE ("core_rem core_reset
-  # gql_rem gql_reset"); everything else echoes its arguments and the umask.
-  # Every call is recorded, one line each.
+  # The real gh. GH_STUB_RATE is "core_rem core_reset gql_rem gql_reset":
+  # `api rate_limit` prints the core half, the governor's own rateLimit query
+  # (`api graphql --include`) answers with the graphql half as X-RateLimit-*
+  # headers, and GH_STUB_GQL_EXIT makes that answer an error with the same
+  # headers. Everything else echoes its arguments and the umask. Every call is
+  # recorded, one line each.
   stub_command gh '
 printf "%s\n" "$*" >>"'"${CALLS}"'"
 if [ "$1 $2" = "api rate_limit" ]; then
   [ -n "${GH_STUB_RATE:-}" ] || exit 1
-  printf "%s\n" "$GH_STUB_RATE"
+  set -- $GH_STUB_RATE
+  printf "%s %s\n" "$1" "$2"
   exit 0
+fi
+if [ "$1 $2 $3" = "api graphql --include" ]; then
+  [ -n "${GH_STUB_RATE:-}" ] || exit 1
+  set -- $GH_STUB_RATE
+  printf "HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: %s\r\nX-Ratelimit-Reset: %s\r\nX-Ratelimit-Resource: graphql\r\n\r\n" "$3" "$4"
+  printf "{\"data\":{\"rateLimit\":{\"remaining\":%s}}}\n" "$3"
+  exit "${GH_STUB_GQL_EXIT:-0}"
 fi
 [ -n "${GH_STUB_OUT:-}" ] && printf "%s\n" "$GH_STUB_OUT"
 printf "gh:%s\n" "$@"
@@ -31,7 +42,7 @@ exit "${GH_STUB_EXIT:-0}"'
   printf 'github.com:\n  user: someone\n' >"${SANDBOX}/.config/gh/hosts.yml"
   export GH_CALL_LOG_DIR="${SANDBOX}/gh-calls"
   mkdir -p "${GH_CALL_LOG_DIR}"
-  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_STUB_OUT GH_QUOTA_CLASS GH_QUOTA_OFF GH_STUB_RATE GH_STUB_EXIT
+  unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_STUB_OUT GH_QUOTA_CLASS GH_QUOTA_OFF GH_STUB_RATE GH_STUB_EXIT GH_STUB_GQL_EXIT
   NOW="$(date +%s)"
 }
 
@@ -168,6 +179,51 @@ rate() {
 
   [ "$status" -eq 0 ]
   [ ! -e "${SLEEPS}" ]
+}
+
+@test "the graphql bucket is read from rateLimit's headers, not from rate_limit" {
+  rate 4000 1000
+
+  run env GH_QUOTA_CLASS=background bash "${WRAPPER}" pr view 1
+
+  [ "$status" -eq 0 ]
+  [ -s "${SLEEPS}" ]
+  grep -q $'\tbackground\t.*waited graphql remaining=1000' "${GH_CALL_LOG_DIR}"/waits-*.log
+  [ "$(calls_of '^api graphql --include --hostname github.com -f query={rateLimit{remaining}}$')" -eq 1 ]
+}
+
+@test "Omnigent's host below the graphql reserve is refused" {
+  rate 4000 1000
+
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" api graphql -f query=x
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == "API rate limit exceeded"* ]]
+  [ "$(calls_of '^api graphql -f query=x')" -eq 0 ]
+}
+
+@test "an exhausted graphql bucket answering with an error is still read" {
+  rate 4000 0
+  export GH_STUB_GQL_EXIT=1
+
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr view 1
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == "API rate limit exceeded"* ]]
+}
+
+@test "an unreadable graphql bucket leaves graphql calls alone and core governed" {
+  rate 1000 0
+  stub_command gh '
+printf "%s\n" "$*" >>"'"${CALLS}"'"
+if [ "$1 $2" = "api rate_limit" ]; then set -- $GH_STUB_RATE; printf "%s %s\n" "$1" "$2"; exit 0; fi
+if [ "$1 $2" = "api graphql" ] && [ "$3" = --include ]; then echo "HTTP/2.0 502 Bad Gateway"; exit 1; fi
+printf "gh:%s\n" "$@"'
+
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" pr view 1
+  [ "$status" -eq 0 ]
+  run env GH_QUOTA_CLASS=host bash "${WRAPPER}" api repos/a/b
+  [ "$status" -eq 1 ]
 }
 
 @test "the quota is read once for many calls" {
