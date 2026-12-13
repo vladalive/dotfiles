@@ -167,6 +167,21 @@ rate() {
   grep -q $'\thost\t.*refused core' "${GH_CALL_LOG_DIR}"/waits-*.log
 }
 
+@test "waits and refusals use UTC timestamps and UTC filenames in Yerevan" {
+  rate 1000 4000
+  for class in host background; do
+    before="$(date -u +%s)"
+    run env TZ=Asia/Yerevan GH_QUOTA_CLASS="$class" bash "${WRAPPER}" api repos/a/b
+    after="$(date -u +%s)"
+    if [ "$class" = host ]; then [ "$status" -eq 1 ]; else [ "$status" -eq 0 ]; fi
+    file="$(grep -l $'\t'"$class"$'\t' "${GH_CALL_LOG_DIR}"/waits-*.log)"
+    stamp="$(tail -n 1 "$file" | cut -f 1)"
+    epoch="$(date -u -d "$stamp" +%s)"
+    [ "$epoch" -ge "$before" ] && [ "$epoch" -le "$after" ]
+    [ "$(basename "$file")" = "waits-${stamp:0:10}.log" ]
+  done
+}
+
 @test "a graphql call is judged by the graphql bucket" {
   rate 0 4000
 
