@@ -327,13 +327,13 @@ govern_quota() {
   wait=$((reset - now + 1))
   ((wait > 0)) || return 0
   if [[ "$class" == host ]]; then
-    note_wait "$class" "refused $bucket remaining=$remaining reset_in=${wait}s"
+    TZ=UTC note_wait "$class" "refused $bucket remaining=$remaining reset_in=${wait}s"
     printf 'API rate limit exceeded: gh wrapper keeps the last %s %s requests for interactive callers; resets in %ss\n' \
       "$need" "$bucket" "$wait" >&2
     return 1
   fi
   ((wait > ${GH_QUOTA_MAX_WAIT:-3600})) && wait="${GH_QUOTA_MAX_WAIT:-3600}"
-  note_wait "$class" "waited $bucket remaining=$remaining ${wait}s"
+  TZ=UTC note_wait "$class" "waited $bucket remaining=$remaining ${wait}s"
   printf 'gh wrapper: %s quota at %s (%s caller), waiting %ss for the reset\n' \
     "$bucket" "$remaining" "$class" "$wait" >&2
   sleep "$wait"
