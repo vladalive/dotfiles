@@ -140,6 +140,9 @@ class BranchRemoveMerged
     unless dry_run
       worktrees.each do |worktree|
         record = release_record(worktree, branch)
+        blocker = protected_blocker([worktree])
+        return skip(branch, blocker[:reason], blocker[:detail]) if blocker
+
         git('worktree', 'remove', worktree)
         record_release(record)
       end
@@ -151,9 +154,7 @@ class BranchRemoveMerged
   # of the dispatcher at the moment of removal. An unreadable answer keeps
   # every worktree: a housekeeping pass must not guess about live sessions.
   def protected_worktrees
-    return @protected_worktrees if defined?(@protected_worktrees)
-
-    @protected_worktrees = read_protected_worktrees
+    read_protected_worktrees
   end
 
   def read_protected_worktrees
@@ -217,10 +218,11 @@ class BranchRemoveMerged
   end
 
   def release_record(worktree, branch)
-    primary = main_checkout(worktree)
+    primary = main_checkout(worktree) || git_value('rev-parse', '--show-toplevel') ||
+              git_value('rev-parse', '--absolute-git-dir')
     {
       path: worktree,
-      repo: (resolve(primary) || primary || worktree),
+      repo: (primary && resolve(primary)) || primary,
       branch: git_value('-C', worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD') || branch,
       head: git_value('-C', worktree, 'rev-parse', '--verify', '--quiet', 'HEAD'),
       removed_at: Time.now.utc.iso8601

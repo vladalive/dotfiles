@@ -146,6 +146,37 @@ RSpec.describe 'git branch-remove-merged' do
   end
 
   describe 'worktrees held by omnigent sessions' do
+    it 'refreshes session protection after each worktree removal' do
+      merged_branch(repo, 'aaa')
+      merged_branch(repo, 'zzz')
+      first = add_worktree('aaa-wt', 'aaa')
+      second = add_worktree('zzz-wt', 'zzz')
+      dispatcher = File.join(sandbox, 'changing-workspaces')
+      File.write(dispatcher, "#!/bin/sh\nif [ -d \"#{first}\" ]; then\n  echo '{\"paths\":[]}'\nelse\n  echo '#{JSON.generate('paths' => [second])}'\nfi\n")
+      File.chmod(0o755, dispatcher)
+
+      stdout, stderr, status = run(env: { 'BRANCH_REMOVE_MERGED_WORKSPACES' => dispatcher })
+
+      expect(status).to be_success, stderr
+      expect(Dir.exist?(first)).to be false
+      expect(Dir.exist?(second)).to be true
+      expect(local_branches(repo)).to include('zzz')
+      expect(stdout).to include('Skipping zzz: worktree belongs to a live omnigent session')
+    end
+
+    it 'records a surviving repository when its git directory is separate' do
+      git!(repo, 'init', '-q', '--separate-git-dir', File.join(sandbox, 'separate.git'))
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+
+      _stdout, stderr, status = run
+
+      expect(status).to be_success, stderr
+      expect(Dir.exist?(worktree)).to be false
+      entry = JSON.parse(File.readlines(released_log).first)
+      expect(entry).to include('path' => worktree, 'repo' => File.realpath(repo))
+    end
+
     it 'keeps a merged branch and its worktree while a session holds it' do
       merged_branch(repo, 'feature')
       worktree = add_worktree('feature-wt', 'feature')
