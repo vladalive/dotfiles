@@ -146,6 +146,19 @@ RSpec.describe 'git branch-remove-merged' do
   end
 
   describe 'worktrees held by omnigent sessions' do
+    it 'keeps the worktree and branch if the release record cannot be written' do
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      blocked = File.join(sandbox, 'not-a-directory')
+      File.write(blocked, 'file')
+
+      stdout, stderr, status = run(env: { 'HOST_UPKEEP_RELEASED_WORKTREES' => File.join(blocked, 'released.jsonl') })
+
+      expect(status.success? && !stdout.include?('Skipping')).to be(false), stderr
+      expect(Dir.exist?(worktree)).to be true
+      expect(local_branches(repo)).to include('feature')
+    end
+
     it 'keeps a branch advanced while merged pull requests are listed' do
       merged_branch(repo, 'feature')
       worktree = add_worktree('feature-wt', 'feature')

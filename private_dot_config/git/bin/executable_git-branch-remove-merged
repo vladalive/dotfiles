@@ -148,8 +148,9 @@ class BranchRemoveMerged
 
         return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
 
+        return skip(branch, 'could not record worktree release', ["  #{worktree}"]) unless record_release(record)
+
         git('worktree', 'remove', worktree)
-        record_release(record)
       end
     end
     return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
@@ -246,8 +247,10 @@ class BranchRemoveMerged
   def record_release(record)
     FileUtils.mkdir_p(File.dirname(@released_log))
     File.open(@released_log, 'a') { |file| file.puts(JSON.generate(record)) }
+    true
   rescue SystemCallError, IOError => e
     @err.puts "could not record the release of #{record[:path]}: #{e.message}"
+    false
   end
 
   # A branch someone just created points at an existing commit and has no
