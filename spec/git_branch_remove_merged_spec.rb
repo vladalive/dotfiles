@@ -146,6 +146,51 @@ RSpec.describe 'git branch-remove-merged' do
   end
 
   describe 'worktrees held by omnigent sessions' do
+    it 'keeps ignored state created during the final dispatcher request' do
+      write_commit(repo, '.gitignore', "runtime-state.db\n", 'ignore runtime state')
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      calls = File.join(sandbox, 'dispatcher-called')
+      dispatcher = File.join(sandbox, 'writing-workspaces')
+      File.write(dispatcher, <<~SH)
+        #!/bin/sh
+        if [ -f "#{calls}" ]; then
+          echo state > "#{worktree}/runtime-state.db"
+        fi
+        touch "#{calls}"
+        echo '{"paths":[]}'
+      SH
+      File.chmod(0o755, dispatcher)
+
+      stdout, stderr, status = run(env: { 'BRANCH_REMOVE_MERGED_WORKSPACES' => dispatcher })
+
+      expect(status).to be_success, stderr
+      expect(File.read(File.join(worktree, 'runtime-state.db'))).to eq("state\n")
+      expect(local_branches(repo)).to include('feature')
+      expect(stdout).to include('worktree holds ignored files')
+    end
+
+    it 'records a permanent repository when run from a linked worktree with a separate git directory' do
+      git!(repo, 'init', '-q', '--separate-git-dir', File.join(sandbox, 'separate.git'))
+      merged_branch(repo, 'feature')
+      target = add_worktree('feature-wt', 'feature')
+      git!(repo, 'branch', 'runner')
+      runner = add_worktree('runner-wt', 'runner')
+      env = { 'BRANCH_REMOVE_MERGED_GH' => 'false',
+              'BRANCH_REMOVE_MERGED_WORKSPACES' => fake_workspaces,
+              'HOST_UPKEEP_RELEASED_WORKTREES' => released_log }
+
+      _stdout, stderr, status = run_script('git-branch-remove-merged', chdir: runner, env: env)
+
+      expect(status).to be_success, stderr
+      expect(Dir.exist?(target)).to be false
+      entry = JSON.parse(File.readlines(released_log).first)
+      git!(repo, 'worktree', 'remove', runner)
+      expect(entry.fetch('repo')).to eq(File.realpath(File.join(sandbox, 'separate.git')))
+      git!(entry.fetch('repo'), 'worktree', 'add', '--detach', target, entry.fetch('head'))
+      expect(git!(target, 'rev-parse', 'HEAD').strip).to eq(entry.fetch('head'))
+    end
+
     it 'refreshes session protection after each worktree removal' do
       merged_branch(repo, 'aaa')
       merged_branch(repo, 'zzz')
@@ -174,7 +219,7 @@ RSpec.describe 'git branch-remove-merged' do
       expect(status).to be_success, stderr
       expect(Dir.exist?(worktree)).to be false
       entry = JSON.parse(File.readlines(released_log).first)
-      expect(entry).to include('path' => worktree, 'repo' => File.realpath(repo))
+      expect(entry).to include('path' => worktree, 'repo' => File.realpath(File.join(sandbox, 'separate.git')))
     end
 
     it 'keeps a merged branch and its worktree while a session holds it' do

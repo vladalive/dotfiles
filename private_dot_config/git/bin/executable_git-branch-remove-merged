@@ -143,6 +143,9 @@ class BranchRemoveMerged
         blocker = protected_blocker([worktree])
         return skip(branch, blocker[:reason], blocker[:detail]) if blocker
 
+        blocker = blocker_for(worktree)
+        return skip(branch, blocker[:reason], blocker[:detail]) if blocker
+
         git('worktree', 'remove', worktree)
         record_release(record)
       end
@@ -218,8 +221,8 @@ class BranchRemoveMerged
   end
 
   def release_record(worktree, branch)
-    primary = main_checkout(worktree) || git_value('rev-parse', '--show-toplevel') ||
-              git_value('rev-parse', '--absolute-git-dir')
+    primary = main_checkout(worktree) ||
+              git_value('-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     {
       path: worktree,
       repo: (primary && resolve(primary)) || primary,
