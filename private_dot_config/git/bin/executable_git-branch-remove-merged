@@ -28,8 +28,10 @@
 # Run it with --dry-run first; it prints the same report without touching
 # anything.
 
+require 'fileutils'
 require 'json'
 require 'open3'
+require 'time'
 require 'yaml'
 
 class BranchRemoveMerged
@@ -57,6 +59,8 @@ class BranchRemoveMerged
     @skipped = 0
     @found = false
     @squash_merged = []
+    @released_log = ENV.fetch('HOST_UPKEEP_RELEASED_WORKTREES',
+                              File.join(Dir.home, '.local', 'state', 'host-upkeep', 'released-worktrees.jsonl'))
   end
 
   def run
@@ -129,11 +133,112 @@ class BranchRemoveMerged
     end
 
     worktrees = worktrees_for(branch)
-    blocker = worktrees.lazy.filter_map { |worktree| blocker_for(worktree) }.first
+    blocker = worktrees.empty? ? nil : protected_blocker(worktrees)
+    blocker ||= worktrees.lazy.filter_map { |worktree| blocker_for(worktree) }.first
     return skip(branch, blocker[:reason], blocker[:detail]) if blocker
 
-    worktrees.each { |worktree| git('worktree', 'remove', worktree) } unless dry_run
+    unless dry_run
+      worktrees.each do |worktree|
+        record = release_record(worktree, branch)
+        git('worktree', 'remove', worktree)
+        record_release(record)
+      end
+    end
     remove(branch, worktrees)
+  end
+
+  # The worktrees an unarchived or queued omnigent session still holds, asked
+  # of the dispatcher at the moment of removal. An unreadable answer keeps
+  # every worktree: a housekeeping pass must not guess about live sessions.
+  def protected_worktrees
+    return @protected_worktrees if defined?(@protected_worktrees)
+
+    @protected_worktrees = read_protected_worktrees
+  end
+
+  def read_protected_worktrees
+    command = ENV.fetch('BRANCH_REMOVE_MERGED_WORKSPACES', 'omnigent-dispatch')
+    out, err, status = Open3.capture3(command, 'workspaces', '--json', '--auto')
+    unless status.success?
+      reason = err.to_s.strip.lines.first || "exit #{status.exitstatus}"
+      @err.puts "omnigent-dispatch workspaces failed, so no worktree is removed: #{reason}"
+      return nil
+    end
+
+    answer = JSON.parse(out)
+    paths = answer.is_a?(Hash) ? answer['paths'] : answer
+    unless paths.is_a?(Array) && paths.all? { |path| path.is_a?(String) }
+      @err.puts 'omnigent-dispatch workspaces returned no readable list, so no worktree is removed'
+      return nil
+    end
+
+    paths
+  rescue Errno::ENOENT
+    if File.directory?(File.join(Dir.home, '.omnigent'))
+      @err.puts 'omnigent-dispatch not found while ~/.omnigent exists, so no worktree is removed'
+      nil
+    else
+      []
+    end
+  rescue JSON::ParserError => e
+    @err.puts "omnigent-dispatch workspaces returned invalid JSON, so no worktree is removed: #{e.message}"
+    nil
+  end
+
+  def protected_blocker(worktrees)
+    paths = protected_worktrees
+    if paths.nil?
+      return { reason: 'the omnigent session list could not be read',
+               detail: worktrees.map { |worktree| "  #{worktree}" } }
+    end
+
+    held = worktrees.find { |worktree| held_by_session?(worktree, paths) }
+    return unless held
+
+    { reason: 'worktree belongs to a live omnigent session', detail: ["  #{held}"] }
+  end
+
+  def held_by_session?(worktree, protected_paths)
+    mine = identities(worktree)
+    protected_paths.any? do |path|
+      theirs = identities(path)
+      mine.any? do |one|
+        theirs.any? { |other| same_or_inside?(one, other) || same_or_inside?(other, one) }
+      end
+    end
+  end
+
+  def identities(path)
+    [resolve(path), File.expand_path(path.to_s.chomp('/'))].compact.uniq
+  end
+
+  def same_or_inside?(path, directory)
+    path == directory || path.start_with?("#{directory}/")
+  end
+
+  def release_record(worktree, branch)
+    primary = main_checkout(worktree)
+    {
+      path: worktree,
+      repo: (resolve(primary) || primary || worktree),
+      branch: git_value('-C', worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD') || branch,
+      head: git_value('-C', worktree, 'rev-parse', '--verify', '--quiet', 'HEAD'),
+      removed_at: Time.now.utc.iso8601
+    }
+  end
+
+  def git_value(*args)
+    stdout, _stderr, status = Open3.capture3('git', *args)
+    status.success? ? stdout.strip : nil
+  rescue SystemCallError
+    nil
+  end
+
+  def record_release(record)
+    FileUtils.mkdir_p(File.dirname(@released_log))
+    File.open(@released_log, 'a') { |file| file.puts(JSON.generate(record)) }
+  rescue SystemCallError, IOError => e
+    @err.puts "could not record the release of #{record[:path]}: #{e.message}"
   end
 
   # A branch someone just created points at an existing commit and has no

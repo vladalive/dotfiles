@@ -5,9 +5,22 @@ RSpec.describe 'git branch-remove-merged' do
 
   # No real gh by default: the examples below that care about squash merges hand
   # the script a stand-in, and the rest must not depend on a GitHub login.
+  def released_log = File.join(sandbox, 'released-worktrees.jsonl')
+
+  # A workspaces command that says no session holds any worktree unless a test
+  # hands its own: no real omnigent-dispatch in specs.
+  def fake_workspaces(output = '{"paths":[]}', status: 0)
+    path = File.join(sandbox, "fake-workspaces-#{status}-#{output.hash.abs}")
+    File.write(path, "#!/bin/sh\nif [ #{status} -ne 0 ]; then exit #{status}; fi\ncat <<'JSON'\n#{output}\nJSON\n")
+    File.chmod(0o755, path)
+    path
+  end
+
   def run(*args, env: {})
-    run_script('git-branch-remove-merged', *args, chdir: repo,
-                                                   env: { 'BRANCH_REMOVE_MERGED_GH' => 'false' }.merge(env))
+    defaults = { 'BRANCH_REMOVE_MERGED_GH' => 'false',
+                 'BRANCH_REMOVE_MERGED_WORKSPACES' => fake_workspaces,
+                 'HOST_UPKEEP_RELEASED_WORKTREES' => released_log }
+    run_script('git-branch-remove-merged', *args, chdir: repo, env: defaults.merge(env))
   end
 
   # A gh that answers `pr list` with the given merged PRs.
@@ -130,6 +143,71 @@ RSpec.describe 'git branch-remove-merged' do
     expect(stdout).to include('Would remove 1 merged branch and 1 worktree.')
     expect(local_branches(repo)).to include('feature')
     expect(Dir.exist?(worktree)).to be true
+  end
+
+  describe 'worktrees held by omnigent sessions' do
+    it 'keeps a merged branch and its worktree while a session holds it' do
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      output = JSON.generate({ 'paths' => [worktree], 'auto_release' => true, 'note' => nil })
+
+      stdout, _stderr, = run(env: { 'BRANCH_REMOVE_MERGED_WORKSPACES' => fake_workspaces(output) })
+
+      expect(stdout).to include('Skipping feature: worktree belongs to a live omnigent session')
+      expect(local_branches(repo)).to include('feature')
+      expect(Dir.exist?(worktree)).to be true
+      expect(File.exist?(released_log)).to be false
+    end
+
+    it 'protects the worktree when the session names a directory inside it' do
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      inside = File.join(worktree, 'app')
+      FileUtils.mkdir_p(inside)
+      output = JSON.generate({ 'paths' => [inside], 'auto_release' => true })
+
+      stdout, _stderr, = run(env: { 'BRANCH_REMOVE_MERGED_WORKSPACES' => fake_workspaces(output) })
+
+      expect(stdout).to include('Skipping feature: worktree belongs to a live omnigent session')
+      expect(Dir.exist?(worktree)).to be true
+    end
+
+    it 'keeps the worktree when the session list cannot be read' do
+      FileUtils.mkdir_p(File.join(sandbox, '.omnigent'))
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+
+      stdout, _stderr, = run(env: { 'BRANCH_REMOVE_MERGED_WORKSPACES' => fake_workspaces('', status: 1) })
+
+      expect(stdout).to include('Skipping feature:')
+      expect(local_branches(repo)).to include('feature')
+      expect(Dir.exist?(worktree)).to be true
+    end
+
+    it 'records each removed worktree in released-worktrees.jsonl' do
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      head = git!(worktree, 'rev-parse', 'HEAD').strip
+
+      stdout, _stderr, = run
+
+      expect(stdout).to include('Removed feature (and 1 worktree)')
+      expect(Dir.exist?(worktree)).to be false
+      entries = File.readlines(released_log, chomp: true).map { |line| JSON.parse(line) }
+      expect(entries.size).to eq(1)
+      expect(entries.first).to include('path' => worktree, 'branch' => 'feature', 'head' => head,
+                                       'repo' => File.realpath(repo))
+      expect(entries.first['removed_at']).to match(/\A\d{4}-\d{2}-\d{2}T/)
+    end
+
+    it 'does not record removals under --dry-run' do
+      merged_branch(repo, 'feature')
+      add_worktree('feature-wt', 'feature')
+
+      run('--dry-run')
+
+      expect(File.exist?(released_log)).to be false
+    end
   end
 
   describe 'a branch with no commits of its own' do
