@@ -146,6 +146,32 @@ RSpec.describe 'git branch-remove-merged' do
   end
 
   describe 'worktrees held by omnigent sessions' do
+    it 'keeps a worktree and branch when the branch advances during the final dispatcher call' do
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      calls = File.join(sandbox, 'dispatcher-called')
+      dispatcher = File.join(sandbox, 'committing-workspaces')
+      File.write(dispatcher, <<~SH)
+        #!/bin/sh
+        if [ -f "#{calls}" ]; then
+          echo new > "#{worktree}/new.txt"
+          git -C "#{worktree}" add new.txt
+          git -C "#{worktree}" commit -q -m new
+        fi
+        touch "#{calls}"
+        echo '{"paths":[]}'
+      SH
+      File.chmod(0o755, dispatcher)
+
+      stdout, stderr, status = run(env: { 'BRANCH_REMOVE_MERGED_WORKSPACES' => dispatcher })
+
+      expect(status).to be_success, stderr
+      expect(Dir.exist?(worktree)).to be true
+      expect(local_branches(repo)).to include('feature')
+      expect(git!(worktree, 'log', '-1', '--format=%s').strip).to eq('new')
+      expect(stdout).to include('Skipping feature: branch tip changed')
+    end
+
     it 'keeps ignored state created during the final dispatcher request' do
       write_commit(repo, '.gitignore', "runtime-state.db\n", 'ignore runtime state')
       merged_branch(repo, 'feature')

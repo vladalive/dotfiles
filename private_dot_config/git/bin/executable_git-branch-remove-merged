@@ -126,6 +126,8 @@ class BranchRemoveMerged
 
   def consider(branch)
     @found = true
+    original_head = git_value('rev-parse', '--verify', "refs/heads/#{branch}")
+    return skip(branch, 'branch tip could not be read') unless original_head
 
     if !own_commits?(branch) && fresh?(branch)
       skip(branch, 'no commits of its own yet (still fresh/claimed)')
@@ -146,10 +148,14 @@ class BranchRemoveMerged
         blocker = blocker_for(worktree)
         return skip(branch, blocker[:reason], blocker[:detail]) if blocker
 
+        return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
+
         git('worktree', 'remove', worktree)
         record_release(record)
       end
     end
+    return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
+
     remove(branch, worktrees)
   end
 
