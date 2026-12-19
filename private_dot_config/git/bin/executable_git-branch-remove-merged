@@ -64,7 +64,7 @@ class BranchRemoveMerged
   end
 
   def run
-    candidates.each { |branch| consider(branch) }
+    candidates.each { |branch, sha| consider(branch, sha) }
     report
     0
   rescue GitError => e
@@ -79,15 +79,15 @@ class BranchRemoveMerged
   def candidates
     current = git('branch', '--show-current').strip
 
-    merged = git('for-each-ref', '--format=%(refname:short)', 'refs/heads', '--merged')
+    merged = git('for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads', '--merged')
              .lines(chomp: true)
-             .map(&:strip)
-             .reject(&:empty?)
+             .map(&:split).to_h
 
-    @squash_merged = squash_merged_branches - merged
+    squashed = squash_merged_branches.to_h.reject { |branch, _| merged.key?(branch) }
+    @squash_merged = squashed.keys
 
-    (merged + @squash_merged)
-      .reject { |branch| PROTECTED.include?(branch) || branch == current }
+    merged.merge(squashed)
+      .reject { |branch, _| PROTECTED.include?(branch) || branch == current }
   end
 
   # A squash-merge never makes the branch's commits reachable from HEAD, so
@@ -102,7 +102,6 @@ class BranchRemoveMerged
       .lines(chomp: true)
       .map(&:split)
       .select { |branch, tip| heads.fetch(branch, []).include?(tip) }
-      .map(&:first)
   end
 
   def merged_pr_heads
@@ -124,10 +123,9 @@ class BranchRemoveMerged
     {}
   end
 
-  def consider(branch)
+  def consider(branch, original_head)
     @found = true
-    original_head = git_value('rev-parse', '--verify', "refs/heads/#{branch}")
-    return skip(branch, 'branch tip could not be read') unless original_head
+    return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
 
     if !own_commits?(branch) && fresh?(branch)
       skip(branch, 'no commits of its own yet (still fresh/claimed)')
@@ -156,7 +154,7 @@ class BranchRemoveMerged
     end
     return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
 
-    remove(branch, worktrees)
+    remove(branch, worktrees, original_head)
   end
 
   # The worktrees an unarchived or queued omnigent session still holds, asked
@@ -363,7 +361,7 @@ class BranchRemoveMerged
     nil
   end
 
-  def remove(branch, worktrees)
+  def remove(branch, worktrees, original_head)
     count = worktrees.size
     label = count == 1 ? 'worktree' : 'worktrees'
 
@@ -374,7 +372,7 @@ class BranchRemoveMerged
       out.puts "Would remove #{branch}#{suffix}"
       worktrees.each { |worktree| out.puts "  #{worktree}" }
     else
-      git('branch', '-D', branch)
+      git('update-ref', '-d', "refs/heads/#{branch}", original_head)
       out.puts "Removed #{branch}#{suffix}"
     end
 
