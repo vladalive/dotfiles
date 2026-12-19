@@ -132,6 +132,9 @@ class BranchRemoveMerged
       return
     end
 
+    blocker = branch_in_use(branch)
+    return skip(branch, blocker[:reason], blocker[:detail]) if blocker
+
     worktrees = worktrees_for(branch)
     blocker = worktrees.empty? ? nil : protected_blocker(worktrees)
     blocker ||= worktrees.lazy.filter_map { |worktree| blocker_for(worktree) }.first
@@ -139,20 +142,33 @@ class BranchRemoveMerged
 
     unless dry_run
       worktrees.each do |worktree|
-        record = release_record(worktree, branch)
         blocker = protected_blocker([worktree])
         return skip(branch, blocker[:reason], blocker[:detail]) if blocker
 
         blocker = blocker_for(worktree)
         return skip(branch, blocker[:reason], blocker[:detail]) if blocker
 
+        # Everything above can take a while (the dispatcher is a process of its
+        # own), so what the worktree is and holds is read again only now,
+        # right before it goes, and must still be the candidate that was judged.
+        blocker = branch_in_use(branch)
+        return skip(branch, blocker[:reason], blocker[:detail]) if blocker
+
         return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
+
+        record = release_record(worktree, branch)
+        unless record[:branch] == branch && record[:head] == original_head
+          return skip(branch, 'worktree changed during cleanup', ["  #{worktree}"])
+        end
 
         return skip(branch, 'could not record worktree release', ["  #{worktree}"]) unless record_release(record)
 
         git('worktree', 'remove', worktree)
       end
     end
+    blocker = branch_in_use(branch, attached: !dry_run)
+    return skip(branch, blocker[:reason], blocker[:detail]) if blocker
+
     return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
 
     remove(branch, worktrees, original_head)
@@ -268,6 +284,72 @@ class BranchRemoveMerged
     created = status.success? ? stdout.lines.last.to_s[/@\{(\d+)\}/, 1] : nil
 
     created.nil? || Time.now.to_i - created.to_i < EMPTY_GRACE
+  end
+
+  OPERATION_FILES = %w[rebase-merge rebase-apply BISECT_LOG MERGE_HEAD REBASE_HEAD CHERRY_PICK_HEAD REVERT_HEAD].freeze
+
+  # `git branch -d` refuses a branch a worktree has checked out or is in the
+  # middle of rebasing or bisecting; `update-ref -d` refuses nothing, so the
+  # same protection is rebuilt here. A stopped rebase shows as a detached HEAD
+  # in `worktree list`, so the branch is found in each worktree's own git dir.
+  # An operation whose branch cannot be read blocks too: not knowing is not
+  # permission.
+  #
+  # Before the worktrees are removed only an unfinished operation holds a
+  # branch (an attached worktree is what is about to be removed); afterwards
+  # (`attached: true`) any worktree still on it holds it, which also covers a
+  # main checkout that `worktree remove` cannot take.
+  def branch_in_use(branch, attached: false)
+    ref = "refs/heads/#{branch}"
+    holders = all_worktrees.select do |worktree|
+      (attached && worktree[:branch] == ref) || operation_on?(worktree[:path], ref, branch)
+    end
+    return if holders.empty?
+
+    { reason: 'branch is checked out or in the middle of an operation in a worktree',
+      detail: holders.map { |worktree| "  #{worktree[:path]}" } }
+  end
+
+  def all_worktrees
+    found = []
+    git('worktree', 'list', '--porcelain').each_line(chomp: true) do |line|
+      case line
+      when /\Aworktree (.+)\z/ then found << { path: Regexp.last_match(1), branch: nil }
+      when /\Abranch (.+)\z/ then found.last[:branch] = Regexp.last_match(1) if found.any?
+      end
+    end
+    found
+  end
+
+  def operation_on?(path, ref, branch)
+    gitdir = git_value('-C', path, 'rev-parse', '--absolute-git-dir')
+    return false unless gitdir
+
+    OPERATION_FILES.any? do |name|
+      next false unless File.exist?(File.join(gitdir, name))
+
+      case name
+      when 'rebase-merge', 'rebase-apply'
+        head_name = begin
+          File.read(File.join(gitdir, name, 'head-name')).strip
+        rescue SystemCallError
+          nil
+        end
+        head_name.nil? || head_name == ref
+      when 'BISECT_LOG'
+        start = begin
+          File.read(File.join(gitdir, 'BISECT_START')).strip
+        rescue SystemCallError
+          nil
+        end
+        start.nil? || start == branch || start == ref
+      else
+        # MERGE_HEAD, REBASE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD: an unfinished
+        # step on whatever HEAD is. Only a worktree whose HEAD is this branch
+        # (or unreadable) is held by it; that is the attached case, caught above.
+        git_value('-C', path, 'symbolic-ref', '--quiet', 'HEAD') == ref
+      end
+    end
   end
 
   def worktrees_for(branch)

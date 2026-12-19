@@ -205,6 +205,56 @@ RSpec.describe 'git branch-remove-merged' do
       expect(stdout).to include('Skipping feature: branch tip changed')
     end
 
+    it 'keeps a branch whose worktree is stopped in an interactive rebase' do
+      git!(repo, 'checkout', '-q', '-b', 'feature')
+      write_commit(repo, 'a.txt', "a\n", 'first')
+      write_commit(repo, 'b.txt', "b\n", 'second')
+      git!(repo, 'checkout', '-q', 'master')
+      git!(repo, 'merge', '-q', '--no-ff', '-m', 'merge feature', 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      git!(worktree, 'rebase', '-i', 'HEAD~2', env: { 'GIT_SEQUENCE_EDITOR' => "sed -i '1s/^pick/edit/'" })
+      expect(git!(worktree, 'branch', '--show-current').strip).to eq('')
+
+      stdout, stderr, status = run
+
+      expect(status).to be_success, stderr
+      expect(Dir.exist?(worktree)).to be true
+      expect(local_branches(repo)).to include('feature')
+      expect(stdout).to include('Skipping feature: branch is checked out or in the middle of an operation')
+    end
+
+    it 'keeps a worktree that the dispatcher detached and committed in during the final call' do
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      calls = File.join(sandbox, 'dispatcher-called')
+      dispatcher = File.join(sandbox, 'detaching-workspaces')
+      # Skips the first two calls (initial check, first in-loop check), acts on
+      # the last one before removal.
+      File.write(dispatcher, <<~SH)
+        #!/bin/sh
+        n=$(cat "#{calls}" 2>/dev/null || echo 0)
+        n=$((n + 1))
+        echo $n > "#{calls}"
+        if [ "$n" -ge 2 ]; then
+          git -C "#{worktree}" checkout -q --detach
+          echo new > "#{worktree}/new.txt"
+          git -C "#{worktree}" add new.txt
+          git -C "#{worktree}" commit -q -m detached
+        fi
+        echo '{"paths":[]}'
+      SH
+      File.chmod(0o755, dispatcher)
+
+      stdout, stderr, status = run(env: { 'BRANCH_REMOVE_MERGED_WORKSPACES' => dispatcher })
+
+      expect(status).to be_success, stderr
+      expect(Dir.exist?(worktree)).to be true
+      expect(local_branches(repo)).to include('feature')
+      expect(git!(worktree, 'log', '-1', '--format=%s').strip).to eq('detached')
+      expect(stdout).to include('Skipping feature')
+      expect(File.exist?(released_log)).to be false
+    end
+
     it 'keeps ignored state created during the final dispatcher request' do
       write_commit(repo, '.gitignore', "runtime-state.db\n", 'ignore runtime state')
       merged_branch(repo, 'feature')
