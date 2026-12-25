@@ -98,7 +98,7 @@ function _ai_step () {
 # Claude Code: refresh every marketplace, then each installed plugin (which also
 # pulls the skills/agents those plugins bundle). No native --all, so loop the list.
 # A dead/stale entry (plugin removed upstream) is reported but does NOT fail the
-# step - only a marketplace-refresh failure does.
+# step. Marketplace refresh and plugin list failures fail the step.
 function _ai_update_claude_plugins () {
   # git ops run via _ai_run_git: non-interactive (no prompt / no credential
   # helper / batch SSH) so an auth-needing marketplace fails fast instead of
@@ -106,7 +106,12 @@ function _ai_update_claude_plugins () {
   # here-string (zsh/bash-safe).
   local p plugins failed=()
   _ai_run_git 120 claude plugin marketplace update || return 1
-  plugins="$(claude plugin list 2>/dev/null | grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9._-]+' | sort -u)"
+  # Claude lists built-ins alongside marketplace plugins, but cannot update them.
+  if ! plugins="$(set -o pipefail; claude plugin list --json |
+    jq -r 'map(.id | select(endswith("@builtin") | not)) | unique[]')"; then
+    printf '   Could not read the Claude plugin list.\n' >&2
+    return 1
+  fi
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     _ai_run_git 90 claude plugin update "$p" || failed+=("$p")
