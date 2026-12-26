@@ -1,14 +1,19 @@
 #!/bin/sh
+# gpg-shim: dotfiles executable_gpg
 # Keep the usual gpg from PATH. With no controlling tty, retry the plain
 # stdin clearsign command with the same preset helper Git uses.
+shim_marker='# gpg-shim: dotfiles executable_gpg'
 remaining="${PATH}:"
 while [ -n "${remaining}" ]; do
   directory="${remaining%%:*}"
   remaining="${remaining#*:}"
   program="${directory:-.}/gpg"
-  # Skip this shim even if another PATH entry reaches it through a symlink.
+  # Skip this shim even if another PATH entry reaches it through a symlink,
+  # and every other copy of it, so two installed copies cannot exec each other
+  # forever.
   # shellcheck disable=SC3013
-  if [ -f "${program}" ] && [ -x "${program}" ] && [ ! "${program}" -ef "$0" ]; then
+  if [ -f "${program}" ] && [ -x "${program}" ] && [ ! "${program}" -ef "$0" ] &&
+    ! head -c 512 "${program}" 2>/dev/null | grep -qF "${shim_marker}"; then
     if [ "$#" -eq 1 ] && { [ "$1" = --clearsign ] || [ "$1" = --clear-sign ]; } && ! (: </dev/tty) 2>/dev/null; then
       GPG_SIGN_RETRY_PROGRAM="${program}" exec "$(dirname "$0")/gpg-sign-retry" "$@"
     fi
