@@ -10,4 +10,8 @@ Environment=ASDF_DATA_DIR=%h/.asdf
 ExecStart=%h/.config/git/bin/gpg-preset-signing
 # 3: no passphrase stored in BWS for this key yet - nothing to do, not a failure.
 SuccessExitStatus=3
+# Keep the gpg-agent this run started (when none was running): systemd's
+# default KillMode=control-group kills it when the oneshot exits, so the timer
+# could never leave an unlocked agent alive after a restart.
+KillMode=process
 TimeoutStartSec=2min
