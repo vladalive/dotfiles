@@ -7,7 +7,10 @@ Type=oneshot
 # Homebrew on NewBlack, and server10 keeps tools in ~/local/bin.
 Environment=PATH=%h/.local/bin:%h/local/bin:%h/.asdf/shims:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 Environment=ASDF_DATA_DIR=%h/.asdf
+Environment=GPG_PRESET_SYSTEMD_LAUNCH=1
 ExecStart=%h/.config/git/bin/gpg-preset-signing
 # 3: no passphrase stored in BWS for this key yet - nothing to do, not a failure.
 SuccessExitStatus=3
+# The helper starts gpg-agent in its own transient service. Keep the default
+# control-group kill mode here so a timed-out envs or bws is also terminated.
 TimeoutStartSec=2min

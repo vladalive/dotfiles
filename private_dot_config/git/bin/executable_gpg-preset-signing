@@ -85,8 +85,21 @@ def preset(grips, secret)
   end
 end
 
+def launch_agent
+  return unless ENV['GPG_PRESET_SYSTEMD_LAUNCH'] == '1'
+
+  _out, err, status = sh('systemd-run', '--user', '--quiet', '--collect',
+                         '--property=Type=notify', '--property=NotifyAccess=all',
+                         '--property=ExitType=cgroup', '--property=TimeoutStartSec=30s',
+                         "--setenv=PATH=#{ENV.fetch('PATH')}",
+                         '/bin/sh', '-c', 'gpgconf --launch gpg-agent && systemd-notify --ready')
+  fail!("cannot start gpg-agent in its own service: #{err.lines.first&.strip}") unless status.success?
+end
+
 key = signing_key
 keyid = key[-16..].upcase
+
+launch_agent
 
 if ARGV.include?('--check')
   fail!("#{keyid} is locked") unless unlocked?(key)
@@ -106,6 +119,7 @@ if results.any? { |ok, msg| !ok && msg.include?('Not supported') }
   # The running agent predates allow-preset-passphrase. The key is locked, so
   # nothing cached is lost by restarting it; the socket starts a fresh one.
   sh('gpgconf', '--kill', 'gpg-agent')
+  launch_agent
   say('restarted gpg-agent to pick up allow-preset-passphrase')
   results = preset(grips, secret)
 end
