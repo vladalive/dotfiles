@@ -43,6 +43,10 @@ RSpec.describe 'gpg-preset-signing' do
         --kill) touch "$S/killed" ;;
       esac
     SH
+    stub('systemd-run', <<~SH)
+      printf '%s\n' "$*" >> "$S/launches"
+      [ ! -f "$S/launch-fails" ]
+    SH
     stub('gpg-preset-passphrase', <<~SH)
       if [ -f "$S/unsupported" ] && [ ! -f "$S/killed" ]; then
         cat >/dev/null; echo "gpg-preset-passphrase: caching passphrase failed: Not supported" >&2; exit 2
@@ -53,8 +57,8 @@ RSpec.describe 'gpg-preset-signing' do
     SH
   end
 
-  def run(*args)
-    env = { 'PATH' => "#{@bin}:/usr/bin:/bin" }
+  def run(*args, systemd: false)
+    env = { 'PATH' => "#{@bin}:/usr/bin:/bin", 'GPG_PRESET_SYSTEMD_LAUNCH' => systemd ? '1' : nil }
     script = File.join(SCRIPT_DIR, 'executable_gpg-preset-signing')
     Open3.capture3(env, RbConfig.ruby, script, *args)
   end
@@ -99,6 +103,29 @@ RSpec.describe 'gpg-preset-signing' do
     expect(status.exitstatus).to eq(0)
     expect(File).to exist(state('killed'))
     expect(out).to include('restarted gpg-agent')
+  end
+
+  it 'starts the agent in a separate service before signing and again after a restart' do
+    File.write(state('stored'), passphrase)
+    FileUtils.touch(state('unsupported'))
+
+    _out, _err, status = run(systemd: true)
+
+    expect(status.exitstatus).to eq(0)
+    launches = File.readlines(state('launches'))
+    expect(launches.size).to eq(2)
+    expect(launches).to all(include('--property=ExitType=cgroup'))
+    expect(launches).to all(include('gpgconf --launch gpg-agent'))
+  end
+
+  it 'fails before touching gpg if the separate agent service cannot start' do
+    FileUtils.touch(state('launch-fails'))
+
+    _out, err, status = run(systemd: true)
+
+    expect(status.exitstatus).to eq(1)
+    expect(err).to include('cannot start gpg-agent in its own service')
+    expect(File).not_to exist(state('preset-GRIP1'))
   end
 
   it 'fails when the stored passphrase does not unlock the key' do
