@@ -64,6 +64,16 @@ RSpec.describe 'git branch-remove-merged' do
     expect(local_branches(repo)).not_to include('feature')
   end
 
+  it 'does not leave upstream configuration for a recreated branch' do
+    merged_branch(repo, 'feature')
+    git!(repo, 'config', 'branch.feature.remote', 'origin')
+    git!(repo, 'config', 'branch.feature.merge', 'refs/heads/master')
+    _stdout, stderr, status = run
+    expect(status).to be_success, stderr
+    git!(repo, 'branch', 'feature')
+    expect(git!(repo, 'config', '--local', '--list')).not_to include('branch.feature.')
+  end
+
   it 'never touches a protected branch' do
     merged_branch(repo, 'develop')
 
@@ -221,6 +231,42 @@ RSpec.describe 'git branch-remove-merged' do
       expect(Dir.exist?(worktree)).to be true
       expect(local_branches(repo)).to include('feature')
       expect(stdout).to include('Skipping feature: branch is checked out or in the middle of an operation')
+    end
+
+    it 'keeps the stopped branch and update-refs branches when its worktree is inaccessible' do
+      git!(repo, 'checkout', '-q', '-b', 'feature')
+      write_commit(repo, 'a.txt', "a\n", 'first')
+      branch_created('intermediate', days: 3)
+      write_commit(repo, 'b.txt', "b\n", 'second')
+      git!(repo, 'checkout', '-q', 'master')
+      git!(repo, 'merge', '-q', '--no-ff', '-m', 'merge feature', 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      git!(worktree, 'rebase', '-i', '--update-refs', 'HEAD~2', env: { 'GIT_SEQUENCE_EDITOR' => "sed -i '1s/^pick/edit/'" })
+      gitdir = git!(worktree, 'rev-parse', '--absolute-git-dir').strip
+      expect(File.read(File.join(gitdir, 'rebase-merge', 'update-refs'))).to include('refs/heads/intermediate')
+      File.rename(worktree, "#{worktree}-unavailable")
+
+      stdout, stderr, status = run
+      expect(status).to be_success, stderr
+      expect(local_branches(repo)).to include('feature', 'intermediate')
+      expect(stdout).to include('Skipping feature: branch is checked out or in the middle of an operation',
+                                'Skipping intermediate: branch is checked out or in the middle of an operation')
+    end
+
+    it 'keeps a worktree detached at the same commit during the final check' do
+      merged_branch(repo, 'feature')
+      worktree = add_worktree('feature-wt', 'feature')
+      calls = File.join(sandbox, 'dispatcher-called')
+      dispatcher = File.join(sandbox, 'detaching-workspaces')
+      File.write(dispatcher, "#!/bin/sh\nif [ -f \"#{calls}\" ]; then git -C \"#{worktree}\" checkout -q --detach; fi\ntouch \"#{calls}\"\necho '{\"paths\":[]}'\n")
+      File.chmod(0o755, dispatcher)
+
+      stdout, stderr, status = run(env: { 'BRANCH_REMOVE_MERGED_WORKSPACES' => dispatcher })
+      expect(status).to be_success, stderr
+      expect(stdout).to include('Skipping feature: worktree changed during cleanup')
+      expect(Dir.exist?(worktree)).to be true
+      expect(local_branches(repo)).to include('feature')
+      expect(File.exist?(released_log)).to be false
     end
 
     it 'keeps a worktree that the dispatcher detached and committed in during the final call' do
