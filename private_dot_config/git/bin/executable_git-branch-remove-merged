@@ -320,8 +320,8 @@ class BranchRemoveMerged
     end
     common = git('rev-parse', '--path-format=absolute', '--git-common-dir').strip
     metadata = Dir.glob(File.join(common, 'worktrees', '*', 'gitdir')).each_with_object({}) do |file, paths|
-      path = File.dirname(File.read(file).strip)
-      paths[File.expand_path(path)] = File.dirname(file)
+      path = File.expand_path(File.read(file).strip, File.dirname(file))
+      paths[File.dirname(path)] = File.dirname(file)
     rescue SystemCallError
       next
     end
@@ -359,7 +359,7 @@ class BranchRemoveMerged
         # step on whatever HEAD is. Only a worktree whose HEAD is this branch
         # (or unreadable) is held by it; that is the attached case, caught above.
         head = File.read(File.join(gitdir, 'HEAD')).strip
-        head == "ref: #{ref}" || !head.start_with?('ref: ')
+        head == "ref: #{ref}"
       end
     end
   rescue SystemCallError

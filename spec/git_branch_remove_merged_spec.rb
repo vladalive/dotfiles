@@ -233,6 +233,42 @@ RSpec.describe 'git branch-remove-merged' do
       expect(stdout).to include('Skipping feature: branch is checked out or in the middle of an operation')
     end
 
+    it 'removes an unrelated merged branch while another worktree is stopped in a conflicting rebase' do
+      merged_branch(repo, 'done-work')
+      write_commit(repo, 'conflict.txt', "base\n", 'base')
+      git!(repo, 'checkout', '-q', '-b', 'other')
+      write_commit(repo, 'conflict.txt', "other\n", 'other change')
+      git!(repo, 'checkout', '-q', 'master')
+      write_commit(repo, 'conflict.txt', "master\n", 'master change')
+      worktree = add_worktree('other-wt', 'other')
+      _output, _errors, rebase = Open3.capture3(git_env, 'git', 'rebase', 'master', chdir: worktree)
+      expect(rebase).not_to be_success
+      gitdir = git!(worktree, 'rev-parse', '--absolute-git-dir').strip
+      expect(File.exist?(File.join(gitdir, 'REBASE_HEAD'))).to be true
+
+      stdout, stderr, status = run
+      expect(status).to be_success, stderr
+      expect(stdout).to include('Removed done-work')
+      expect(local_branches(repo)).not_to include('done-work')
+      expect(local_branches(repo)).to include('other')
+      expect(Dir.exist?(worktree)).to be true
+    end
+
+    it 'removes an unrelated merged branch when another worktree uses relative git paths' do
+      merged_branch(repo, 'done-work')
+      git!(repo, 'branch', 'other')
+      worktree = File.join(sandbox, 'relative-wt')
+      git!(repo, 'worktree', 'add', '--relative-paths', '-q', worktree, 'other')
+      gitdir = git!(worktree, 'rev-parse', '--absolute-git-dir').strip
+      expect(File.read(File.join(gitdir, 'gitdir')).strip).not_to start_with('/')
+
+      stdout, stderr, status = run
+      expect(status).to be_success, stderr
+      expect(stdout).to include('Removed done-work')
+      expect(local_branches(repo)).not_to include('done-work')
+      expect(Dir.exist?(worktree)).to be true
+    end
+
     it 'keeps the stopped branch and update-refs branches when its worktree is inaccessible' do
       git!(repo, 'checkout', '-q', '-b', 'feature')
       write_commit(repo, 'a.txt', "a\n", 'first')
