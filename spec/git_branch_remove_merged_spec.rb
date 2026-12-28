@@ -53,6 +53,17 @@ RSpec.describe 'git branch-remove-merged' do
     File.realpath(path)
   end
 
+  def create_reftable_repo
+    path = File.join(sandbox, 'reftable')
+    FileUtils.mkdir_p(path)
+    git!(path, 'init', '-q', '-b', 'master', '--ref-format=reftable')
+    git!(path, 'config', 'user.name', 'Test Author')
+    git!(path, 'config', 'user.email', 'author@example.test')
+    git!(path, 'config', 'commit.gpgsign', 'false')
+    write_commit(path, 'README.md', "hello\n", 'initial commit')
+    path
+  end
+
   it 'removes a merged branch that has commits of its own' do
     merged_branch(repo, 'feature')
 
@@ -584,6 +595,46 @@ RSpec.describe 'git branch-remove-merged' do
       stdout, _stderr, = run
 
       expect(stdout).to include('Removed feature (and 1 worktree)')
+    end
+  end
+
+  describe 'a worktree stopped in an unfinished merge in a reftable repository' do
+    let(:repo) { create_reftable_repo }
+
+    it 'keeps the branch and its worktree' do
+      merged_branch(repo, 'feature')
+      write_commit(repo, 'master.txt', "master\n", 'advance master')
+      worktree = add_worktree('feature-wt', 'feature')
+      git!(worktree, 'merge', '--no-commit', '-s', 'ours', 'master')
+      gitdir = git!(worktree, 'rev-parse', '--absolute-git-dir').strip
+      expect(File.read(File.join(gitdir, 'HEAD')).strip).not_to eq('ref: refs/heads/feature')
+
+      stdout, stderr, status = run
+
+      expect(status).to be_success, stderr
+      expect(stdout).to include('Skipping feature: branch is checked out or in the middle of an operation')
+      expect(local_branches(repo)).to include('feature')
+      expect(Dir.exist?(worktree)).to be true
+    end
+  end
+
+  describe 'a worktree with an unreadable HEAD' do
+    it 'still keeps its branch while an operation is unfinished' do
+      merged_branch(repo, 'feature')
+      write_commit(repo, 'master.txt', "master\n", 'advance master')
+      worktree = add_worktree('feature-wt', 'feature')
+      git!(worktree, 'merge', '--no-commit', '-s', 'ours', 'master')
+      gitdir = git!(worktree, 'rev-parse', '--absolute-git-dir').strip
+      File.chmod(0o000, File.join(gitdir, 'HEAD'))
+
+      stdout, stderr, status = run
+
+      expect(status).to be_success, stderr
+      expect(stdout).to include('Skipping feature: branch is checked out or in the middle of an operation')
+      expect(local_branches(repo)).to include('feature')
+      expect(Dir.exist?(worktree)).to be true
+    ensure
+      File.chmod(0o644, File.join(gitdir, 'HEAD')) if gitdir
     end
   end
 
