@@ -156,7 +156,7 @@ class BranchRemoveMerged
 
         return skip(branch, 'branch tip changed') unless git_value('rev-parse', '--verify', "refs/heads/#{branch}") == original_head
 
-        record = release_record(worktree, branch)
+        record = release_record(worktree)
         unless record[:branch] == branch && record[:head] == original_head
           return skip(branch, 'worktree changed during cleanup', ["  #{worktree}"])
         end
@@ -241,13 +241,13 @@ class BranchRemoveMerged
     path == directory || path.start_with?("#{directory}/")
   end
 
-  def release_record(worktree, branch)
+  def release_record(worktree)
     primary = main_checkout(worktree) ||
               git_value('-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     {
       path: worktree,
       repo: (primary && resolve(primary)) || primary,
-      branch: git_value('-C', worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD') || branch,
+      branch: git_value('-C', worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD'),
       head: git_value('-C', worktree, 'rev-parse', '--verify', '--quiet', 'HEAD'),
       removed_at: Time.now.utc.iso8601
     }
@@ -302,7 +302,7 @@ class BranchRemoveMerged
   def branch_in_use(branch, attached: false)
     ref = "refs/heads/#{branch}"
     holders = all_worktrees.select do |worktree|
-      (attached && worktree[:branch] == ref) || operation_on?(worktree[:path], ref, branch)
+      (attached && worktree[:branch] == ref) || operation_on?(worktree[:gitdir], ref, branch)
     end
     return if holders.empty?
 
@@ -318,12 +318,21 @@ class BranchRemoveMerged
       when /\Abranch (.+)\z/ then found.last[:branch] = Regexp.last_match(1) if found.any?
       end
     end
+    common = git('rev-parse', '--path-format=absolute', '--git-common-dir').strip
+    metadata = Dir.glob(File.join(common, 'worktrees', '*', 'gitdir')).each_with_object({}) do |file, paths|
+      path = File.expand_path(File.read(file).strip, File.dirname(file))
+      paths[File.dirname(path)] = File.dirname(file)
+    rescue SystemCallError
+      next
+    end
+    found.each_with_index do |worktree, index|
+      worktree[:gitdir] = metadata[File.expand_path(worktree[:path])] || (common if index.zero?)
+    end
     found
   end
 
-  def operation_on?(path, ref, branch)
-    gitdir = git_value('-C', path, 'rev-parse', '--absolute-git-dir')
-    return false unless gitdir
+  def operation_on?(gitdir, ref, branch)
+    return true unless gitdir && File.directory?(gitdir)
 
     OPERATION_FILES.any? do |name|
       next false unless File.exist?(File.join(gitdir, name))
@@ -335,7 +344,9 @@ class BranchRemoveMerged
         rescue SystemCallError
           nil
         end
-        head_name.nil? || head_name == ref
+        updates = File.join(gitdir, name, 'update-refs')
+        update_refs = File.exist?(updates) ? File.readlines(updates, chomp: true) : []
+        head_name.nil? || head_name == ref || update_refs.include?(ref)
       when 'BISECT_LOG'
         start = begin
           File.read(File.join(gitdir, 'BISECT_START')).strip
@@ -347,9 +358,12 @@ class BranchRemoveMerged
         # MERGE_HEAD, REBASE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD: an unfinished
         # step on whatever HEAD is. Only a worktree whose HEAD is this branch
         # (or unreadable) is held by it; that is the attached case, caught above.
-        git_value('-C', path, 'symbolic-ref', '--quiet', 'HEAD') == ref
+        head = File.read(File.join(gitdir, 'HEAD')).strip
+        head == "ref: #{ref}"
       end
     end
+  rescue SystemCallError
+    true
   end
 
   def worktrees_for(branch)
@@ -458,6 +472,8 @@ class BranchRemoveMerged
       worktrees.each { |worktree| out.puts "  #{worktree}" }
     else
       git('update-ref', '-d', "refs/heads/#{branch}", original_head)
+      keys = git('config', '--local', '--name-only', '--list').lines(chomp: true)
+      git('config', '--local', '--remove-section', "branch.#{branch}") if keys.any? { |key| key.rpartition('.').first == "branch.#{branch}" }
       out.puts "Removed #{branch}#{suffix}"
     end
 
