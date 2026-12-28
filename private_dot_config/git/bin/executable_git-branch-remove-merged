@@ -358,8 +358,11 @@ class BranchRemoveMerged
         # MERGE_HEAD, REBASE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD: an unfinished
         # step on whatever HEAD is. Only a worktree whose HEAD is this branch
         # (or unreadable) is held by it; that is the attached case, caught above.
-        head = File.read(File.join(gitdir, 'HEAD')).strip
-        head == "ref: #{ref}"
+        # HEAD is asked of git because a reftable repository writes a placeholder
+        # into the HEAD file.
+        head = git_value('--git-dir', gitdir, 'symbolic-ref', '--quiet', 'HEAD')
+        head == ref ||
+          (head.nil? && git_value('--git-dir', gitdir, 'rev-parse', '--verify', '--quiet', 'HEAD').nil?)
       end
     end
   rescue SystemCallError
