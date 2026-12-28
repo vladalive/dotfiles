@@ -105,7 +105,7 @@ class BranchRemoveMerged
   end
 
   def merged_pr_heads
-    stdout, stderr, status = Open3.capture3(
+    stdout, stderr, status = capture_utf8(
       ENV.fetch('BRANCH_REMOVE_MERGED_GH', 'gh'),
       'pr', 'list', '--state', 'merged', '--limit', '1000', '--json', 'headRefName,headRefOid'
     )
@@ -183,7 +183,7 @@ class BranchRemoveMerged
 
   def read_protected_worktrees
     command = ENV.fetch('BRANCH_REMOVE_MERGED_WORKSPACES', 'omnigent-dispatch')
-    out, err, status = Open3.capture3(command, 'workspaces', '--json', '--auto')
+    out, err, status = capture_utf8(command, 'workspaces', '--json', '--auto')
     unless status.success?
       reason = err.to_s.strip.lines.first || "exit #{status.exitstatus}"
       @err.puts "omnigent-dispatch workspaces failed, so no worktree is removed: #{reason}"
@@ -254,7 +254,7 @@ class BranchRemoveMerged
   end
 
   def git_value(*args)
-    stdout, _stderr, status = Open3.capture3('git', *args)
+    stdout, _stderr, status = capture_utf8('git', *args)
     status.success? ? stdout.strip : nil
   rescue SystemCallError
     nil
@@ -273,14 +273,14 @@ class BranchRemoveMerged
   # reflog entry of its own; `git reflog show` records ": commit" only once
   # something has actually been committed on it.
   def own_commits?(branch)
-    stdout, status = Open3.capture2('git', 'reflog', 'show', branch, err: File::NULL)
+    stdout, _stderr, status = capture_utf8('git', 'reflog', 'show', branch, err: File::NULL)
     status.success? && stdout.include?(': commit')
   end
 
   # Seconds since the branch's oldest reflog entry. A branch with no reflog at
   # all cannot be dated, and what cannot be dated is treated as fresh.
   def fresh?(branch)
-    stdout, status = Open3.capture2('git', 'reflog', 'show', '--date=unix', '--format=%gd', branch, err: File::NULL)
+    stdout, _stderr, status = capture_utf8('git', 'reflog', 'show', '--date=unix', '--format=%gd', branch, err: File::NULL)
     created = status.success? ? stdout.lines.last.to_s[/@\{(\d+)\}/, 1] : nil
 
     created.nil? || Time.now.to_i - created.to_i < EMPTY_GRACE
@@ -320,7 +320,7 @@ class BranchRemoveMerged
     end
     common = git('rev-parse', '--path-format=absolute', '--git-common-dir').strip
     metadata = Dir.glob(File.join(common, 'worktrees', '*', 'gitdir')).each_with_object({}) do |file, paths|
-      path = File.expand_path(File.read(file).strip, File.dirname(file))
+      path = File.expand_path(read_text(file).strip, File.dirname(file))
       paths[File.dirname(path)] = File.dirname(file)
     rescue SystemCallError
       next
@@ -340,16 +340,16 @@ class BranchRemoveMerged
       case name
       when 'rebase-merge', 'rebase-apply'
         head_name = begin
-          File.read(File.join(gitdir, name, 'head-name')).strip
+          read_text(File.join(gitdir, name, 'head-name')).strip
         rescue SystemCallError
           nil
         end
         updates = File.join(gitdir, name, 'update-refs')
-        update_refs = File.exist?(updates) ? File.readlines(updates, chomp: true) : []
+        update_refs = File.exist?(updates) ? File.readlines(updates, chomp: true, encoding: Encoding::UTF_8) : []
         head_name.nil? || head_name == ref || update_refs.include?(ref)
       when 'BISECT_LOG'
         start = begin
-          File.read(File.join(gitdir, 'BISECT_START')).strip
+          read_text(File.join(gitdir, 'BISECT_START')).strip
         rescue SystemCallError
           nil
         end
@@ -508,10 +508,23 @@ class BranchRemoveMerged
   end
 
   def git(*args)
-    stdout, stderr, status = Open3.capture3('git', *args)
+    stdout, stderr, status = capture_utf8('git', *args)
     raise GitError, "git #{args.join(' ')} failed: #{stderr.strip}" unless status.success?
 
     stdout
+  end
+
+  # git and gh write UTF-8. Under LC_ALL=C Ruby would tag their output
+  # US-ASCII, and a regex over a non-ASCII worktree path would then raise
+  # `invalid byte sequence in US-ASCII`.
+  def capture_utf8(*command, **options)
+    stdout, stderr, status = Open3.capture3(*command, **options)
+    [stdout.force_encoding(Encoding::UTF_8), stderr.force_encoding(Encoding::UTF_8), status]
+  end
+
+  # The metadata git stores in its own files is UTF-8 too.
+  def read_text(path)
+    File.read(path, encoding: Encoding::UTF_8)
   end
 end
 

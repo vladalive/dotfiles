@@ -128,6 +128,20 @@ RSpec.describe 'git branch-remove-merged' do
     expect(Dir.exist?(worktree)).to be false
   end
 
+  it 'removes a branch whose worktree path is not ASCII under LC_ALL=C' do
+    merged_branch(repo, 'feature')
+    worktree = File.join(sandbox, 'кириллица', 'feature-wt')
+    FileUtils.mkdir_p(File.dirname(worktree))
+    git!(repo, 'worktree', 'add', '-q', worktree, 'feature')
+
+    stdout, stderr, status = run(env: { 'LC_ALL' => 'C' })
+
+    expect(status).to be_success, stderr
+    expect(stdout).to include('Removed feature (and 1 worktree)')
+    expect(local_branches(repo)).not_to include('feature')
+    expect(Dir.exist?(worktree)).to be false
+  end
+
   it 'skips a branch whose worktree has uncommitted work' do
     merged_branch(repo, 'feature')
     worktree = add_worktree('feature-wt', 'feature')
