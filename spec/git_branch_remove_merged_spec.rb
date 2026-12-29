@@ -314,6 +314,23 @@ RSpec.describe 'git branch-remove-merged' do
                                 'Skipping intermediate: branch is checked out or in the middle of an operation')
     end
 
+    it 'skips a missing worktree and still removes another merged branch' do
+      merged_branch(repo, 'aaa-feature')
+      worktree = add_worktree('aaa-feature-wt', 'aaa-feature')
+      moved = "#{worktree}-moved"
+      File.rename(worktree, moved)
+      merged_branch(repo, 'zzz-done')
+
+      stdout, stderr, status = run
+
+      expect(status).to be_success, stderr
+      expect(stdout).to include('Skipping aaa-feature: worktree directory is missing or inaccessible')
+      expect(stdout).to include(worktree)
+      expect(local_branches(repo)).to include('aaa-feature')
+      expect(local_branches(repo)).not_to include('zzz-done')
+      expect(Dir.exist?(moved)).to be true
+    end
+
     it 'keeps a worktree detached at the same commit during the final check' do
       merged_branch(repo, 'feature')
       worktree = add_worktree('feature-wt', 'feature')
