@@ -107,7 +107,7 @@ RSpec.describe 'git branch-remove-merged' do
     expect(git!(repo, 'config', '--local', '--list')).not_to include('branch.aaa.', 'branch.zzz.')
   end
 
-  it 'preserves the prepared config if the ref update fails' do
+  it 'keeps the branch and releases the config lock if the ref update fails' do
     merged_branch(repo, 'feature')
     git!(repo, 'config', 'branch.feature.remote', 'origin')
     bin = File.join(sandbox, 'git-wrapper')
@@ -120,10 +120,10 @@ RSpec.describe 'git branch-remove-merged' do
     _stdout, stderr, status = run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
 
     expect(status).not_to be_success
-    expect(stderr).to include('may have completed', 'prepared config remains')
+    expect(stderr).to include('Could not remove feature')
     expect(local_branches(repo)).to include('feature')
     expect(git!(repo, 'config', '--local', '--list')).to include('branch.feature.remote')
-    expect(File).to exist(File.join(repo, '.git', 'config.lock'))
+    expect(File).not_to exist(File.join(repo, '.git', 'config.lock'))
   end
 
   it 'never touches a protected branch' do

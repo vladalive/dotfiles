@@ -507,7 +507,14 @@ class BranchRemoveMerged
       # An interruption can arrive after Git commits the ref but before it
       # returns. Keep the prepared lock whenever that outcome is uncertain.
       ref_attempted = true
-      git('update-ref', '-d', "refs/heads/#{branch}", original_head)
+      begin
+        git('update-ref', '-d', "refs/heads/#{branch}", original_head)
+      rescue GitError
+        # A surviving ref keeps the original config meaningful. If it cannot
+        # be read, retain the prepared file for recovery instead of guessing.
+        ref_attempted = false if git_value('rev-parse', '--verify', '--quiet', "refs/heads/#{branch}")
+        raise
+      end
       File.rename(lock, config)
       acquired = false
       true
