@@ -381,7 +381,12 @@ class BranchRemoveMerged
   end
 
   def blocker_for(worktree)
-    if git('-C', worktree, 'status', '--porcelain').strip != ''
+    status = git_value('-C', worktree, 'status', '--porcelain')
+    if status.nil?
+      return { reason: 'worktree directory is missing or inaccessible', detail: ["  #{worktree}"] }
+    end
+
+    if status != ''
       return {
         reason: 'worktree has modified or untracked files',
         detail: ["  #{worktree}", git('-C', worktree, 'status', '--short').chomp]
