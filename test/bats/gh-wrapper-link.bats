@@ -62,6 +62,29 @@ teardown() {
   [ "$output" = "real:pr list" ]
 }
 
+@test "two distinct wrapper copies reach the real gh" {
+  mkdir -p "${SANDBOX}/second" "${SANDBOX}/real"
+  install -m 755 "${SRC}/executable_gh" "${SANDBOX}/second/gh"
+  printf '#!/bin/sh\nprintf "real:%%s\\n" "$*"\n' >"${SANDBOX}/real/gh"
+  chmod +x "${SANDBOX}/real/gh"
+
+  run timeout 5 env PATH="${SANDBOX}/.local/bin:${SANDBOX}/second:${SANDBOX}/real:/usr/bin:/bin" gh pr list
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "real:pr list" ]
+}
+
+@test "Homebrew link to another wrapper copy reaches the real gh" {
+  mkdir -p "${SANDBOX}/second"
+  install -m 755 "${SRC}/executable_gh" "${SANDBOX}/second/gh"
+  ln -sf "${SANDBOX}/second/gh" "${BREW}/bin/gh"
+
+  run timeout 5 env PATH="${SANDBOX}/.local/bin:${BREW}/bin:/usr/bin:/bin" gh pr list
+
+  [ "$status" -eq 0 ]
+  [ "$output" = "real:pr list" ]
+}
+
 @test "a different HOME does not make the wrapper execute itself" {
   mkdir -p "${SANDBOX}/other-home"
   ln -s /bin/bash "${SANDBOX}/.local/bin/bash"

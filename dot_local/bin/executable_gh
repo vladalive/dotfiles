@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gh-wrapper: dotfiles executable_gh
 # gh wrapper: the opencode-native harness sets XDG_CONFIG_HOME to a fresh,
 # empty directory per run, so gh looks for $XDG_CONFIG_HOME/gh/hosts.yml,
 # finds nothing and reports "not logged in" even though the real login lives
@@ -108,19 +109,26 @@ journal_write() {
     "$(journal_command "$@")" >>"$dir/${stamp%%T*}.tsv"
 }
 
-# The real gh is the first one on PATH that is not this script. Homebrew's
+# The real gh is the first one on PATH that is not a copy of this wrapper. Homebrew's
 # bin/gh may itself be a link to this script (gh-wrapper-link), so services
 # whose PATH puts Homebrew before ~/.local/bin still pass through here; then
 # the real gh is Homebrew's opt/gh/bin/gh, which brew keeps on the current
 # version.
 found=""
+is_gh_wrapper() {
+  local first second
+  [[ -r "$1" ]] || return 1
+  { IFS= read -r -n 128 first && IFS= read -r -n 128 second; } <"$1" || return 1
+  [[ "$second" == '# gh-wrapper: dotfiles executable_gh' ]]
+}
 IFS=: read -ra parts <<<"${PATH:-}"
 for dir in "${parts[@]}"; do
   [[ -z "$dir" ]] && continue
   [[ -x "$dir/gh" ]] || continue
-  if [[ "$dir/gh" -ef "${BASH_SOURCE[0]}" ]]; then
-    if [[ -L "$dir/gh" ]]; then
-      [[ -x "$dir/../opt/gh/bin/gh" ]] && found="$dir/../opt/gh/bin/gh" && break
+  if [[ "$dir/gh" -ef "${BASH_SOURCE[0]}" ]] || is_gh_wrapper "$dir/gh"; then
+    if [[ -L "$dir/gh" && -x "$dir/../opt/gh/bin/gh" ]] && ! is_gh_wrapper "$dir/../opt/gh/bin/gh"; then
+      found="$dir/../opt/gh/bin/gh"
+      break
     fi
     continue
   fi
