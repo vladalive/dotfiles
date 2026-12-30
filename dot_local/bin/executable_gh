@@ -113,19 +113,16 @@ journal_write() {
 # whose PATH puts Homebrew before ~/.local/bin still pass through here; then
 # the real gh is Homebrew's opt/gh/bin/gh, which brew keeps on the current
 # version.
-self_dir="$HOME/.local/bin"
-self_real=""
 found=""
 IFS=: read -ra parts <<<"${PATH:-}"
 for dir in "${parts[@]}"; do
-  [[ -z "$dir" || "$dir" == "$self_dir" ]] && continue
+  [[ -z "$dir" ]] && continue
   [[ -x "$dir/gh" ]] || continue
-  if [[ -L "$dir/gh" ]]; then
-    [[ -n "$self_real" ]] || self_real="$(readlink -f "${BASH_SOURCE[0]}")"
-    if [[ "$(readlink -f "$dir/gh")" == "$self_real" ]]; then
+  if [[ "$dir/gh" -ef "${BASH_SOURCE[0]}" ]]; then
+    if [[ -L "$dir/gh" ]]; then
       [[ -x "$dir/../opt/gh/bin/gh" ]] && found="$dir/../opt/gh/bin/gh" && break
-      continue
     fi
+    continue
   fi
   found="$dir/gh"
   break

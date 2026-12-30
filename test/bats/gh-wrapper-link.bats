@@ -62,6 +62,15 @@ teardown() {
   [ "$output" = "real:pr list" ]
 }
 
+@test "a different HOME does not make the wrapper execute itself" {
+  mkdir -p "${SANDBOX}/other-home"
+  ln -s /bin/bash "${SANDBOX}/.local/bin/bash"
+  run -127 timeout 5 env HOME="${SANDBOX}/other-home" PATH="${SANDBOX}/.local/bin" gh --version
+
+  [ "$status" -eq 127 ]
+  [[ "$output" == *"gh wrapper: real gh not found on PATH"* ]]
+}
+
 @test "without the Homebrew gh there is nothing to link" {
   rm "${BREW}/opt/gh"
 
