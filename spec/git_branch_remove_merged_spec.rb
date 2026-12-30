@@ -85,6 +85,47 @@ RSpec.describe 'git branch-remove-merged' do
     expect(git!(repo, 'config', '--local', '--list')).not_to include('branch.feature.')
   end
 
+  it 'keeps every candidate retryable when the Git config lock is held' do
+    %w[aaa zzz].each do |branch|
+      merged_branch(repo, branch)
+      git!(repo, 'config', "branch.#{branch}.remote", 'origin')
+    end
+    lock = File.join(repo, '.git', 'config.lock')
+    File.write(lock, 'held by another process')
+
+    stdout, _stderr, status = run
+    expect(status).not_to be_success
+    expect(stdout).to include('Skipping aaa:', 'Skipping zzz:')
+    expect(local_branches(repo)).to include('aaa', 'zzz')
+    expect(File.read(lock)).to eq('held by another process')
+    expect(git!(repo, 'config', '--local', '--list')).to include('branch.aaa.remote', 'branch.zzz.remote')
+
+    File.unlink(lock)
+    _stdout, stderr, status = run
+    expect(status).to be_success, stderr
+    expect(local_branches(repo)).not_to include('aaa', 'zzz')
+    expect(git!(repo, 'config', '--local', '--list')).not_to include('branch.aaa.', 'branch.zzz.')
+  end
+
+  it 'keeps the branch and releases the config lock if the ref update fails' do
+    merged_branch(repo, 'feature')
+    git!(repo, 'config', 'branch.feature.remote', 'origin')
+    bin = File.join(sandbox, 'git-wrapper')
+    FileUtils.mkdir_p(bin)
+    real_git = `which git`.strip
+    wrapper = File.join(bin, 'git')
+    File.write(wrapper, "#!/bin/sh\n[ \"$1\" = update-ref ] && exit 1\nexec #{real_git} \"$@\"\n")
+    File.chmod(0o755, wrapper)
+
+    _stdout, stderr, status = run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
+
+    expect(status).not_to be_success
+    expect(stderr).to include('Could not remove feature')
+    expect(local_branches(repo)).to include('feature')
+    expect(git!(repo, 'config', '--local', '--list')).to include('branch.feature.remote')
+    expect(File).not_to exist(File.join(repo, '.git', 'config.lock'))
+  end
+
   it 'never touches a protected branch' do
     merged_branch(repo, 'develop')
 

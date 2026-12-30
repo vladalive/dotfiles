@@ -57,6 +57,7 @@ class BranchRemoveMerged
     @removed_branches = 0
     @removed_worktrees = 0
     @skipped = 0
+    @failed = false
     @found = false
     @squash_merged = []
     @released_log = ENV.fetch('HOST_UPKEEP_RELEASED_WORKTREES',
@@ -66,7 +67,7 @@ class BranchRemoveMerged
   def run
     candidates.each { |branch, sha| consider(branch, sha) }
     report
-    0
+    @failed ? 1 : 0
   rescue GitError => e
     @err.puts e.message
     1
@@ -479,14 +480,56 @@ class BranchRemoveMerged
       out.puts "Would remove #{branch}#{suffix}"
       worktrees.each { |worktree| out.puts "  #{worktree}" }
     else
-      git('update-ref', '-d', "refs/heads/#{branch}", original_head)
-      keys = git('config', '--local', '--name-only', '--list').lines(chomp: true)
-      git('config', '--local', '--remove-section', "branch.#{branch}") if keys.any? { |key| key.rpartition('.').first == "branch.#{branch}" }
+      return unless remove_with_config(branch, original_head)
       out.puts "Removed #{branch}#{suffix}"
     end
 
     @removed_branches += 1
     @removed_worktrees += count
+  end
+
+  # Hold Git's config lock across the ref deletion. Prepare the replacement
+  # before deleting the ref, so a busy lock leaves the branch retryable.
+  def remove_with_config(branch, original_head)
+    config = File.realpath(git('rev-parse', '--git-path', 'config').strip)
+    lock = "#{config}.lock"
+    acquired = false
+    ref_attempted = false
+    begin
+      File.open(lock, File::WRONLY | File::CREAT | File::EXCL, File.stat(config).mode & 0o777) do |file|
+        acquired = true
+        file.write(File.binread(config))
+      end
+      keys = git('config', '--file', lock, '--name-only', '--list').lines(chomp: true)
+      if keys.any? { |key| key.rpartition('.').first == "branch.#{branch}" }
+        git('config', '--file', lock, '--remove-section', "branch.#{branch}")
+      end
+      # An interruption can arrive after Git commits the ref but before it
+      # returns. Keep the prepared lock whenever that outcome is uncertain.
+      ref_attempted = true
+      begin
+        git('update-ref', '-d', "refs/heads/#{branch}", original_head)
+      rescue GitError
+        # A surviving ref keeps the original config meaningful. If it cannot
+        # be read, retain the prepared file for recovery instead of guessing.
+        ref_attempted = false if git_value('rev-parse', '--verify', '--quiet', "refs/heads/#{branch}")
+        raise
+      end
+      File.rename(lock, config)
+      acquired = false
+      true
+    rescue GitError, SystemCallError => e
+      @failed = true
+      @err.puts "Could not remove #{branch}: #{e.message}"
+      if ref_attempted
+        @err.puts "The ref update for #{branch} may have completed; its prepared config remains at #{lock}. Inspect both before recovering."
+      else
+        skip(branch, 'configuration or ref could not be updated; retry after resolving the error')
+      end
+      false
+    ensure
+      File.unlink(lock) if acquired && !ref_attempted && File.exist?(lock)
+    end
   end
 
   def skip(branch, reason, detail = [])
@@ -504,8 +547,7 @@ class BranchRemoveMerged
 
     return if @skipped.zero?
 
-    out.puts "Skipped #{@skipped} merged #{plural(@skipped, 'branch', 'branches')} with dirty " \
-             'worktrees, live processes, or no commits of their own.'
+    out.puts "Skipped #{@skipped} merged #{plural(@skipped, 'branch', 'branches')}."
   end
 
   def plural(count, singular, plural)
