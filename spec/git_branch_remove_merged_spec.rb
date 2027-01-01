@@ -126,6 +126,86 @@ RSpec.describe 'git branch-remove-merged' do
     expect(File).not_to exist(File.join(repo, '.git', 'config.lock'))
   end
 
+  it 'counts a worktree removed before a busy config lock prevents branch removal' do
+    merged_branch(repo, 'feature')
+    worktree = add_worktree('feature-wt', 'feature')
+    lock = File.join(repo, '.git', 'config.lock')
+    File.write(lock, 'held')
+
+    stdout, _stderr, status = run
+    expect(status).not_to be_success
+    expect(stdout).to include("Removed worktree #{worktree}", 'Removed 0 merged branches and 1 worktree.')
+    expect(Dir).not_to exist(worktree)
+    expect(local_branches(repo)).to include('feature')
+    expect(File.read(lock)).to eq('held')
+  end
+
+  it 'releases the lock when another process deleted the ref and continues with the next branch' do
+    %w[aaa zzz].each { |branch| merged_branch(repo, branch) }
+    bin = File.join(sandbox, 'git-wrapper')
+    FileUtils.mkdir_p(bin)
+    real_git = `which git`.strip
+    wrapper = File.join(bin, 'git')
+    File.write(wrapper, "#!/bin/sh\nif [ \"$1\" = update-ref ] && [ \"$3\" = refs/heads/aaa ]; then\n  #{real_git} update-ref -d refs/heads/aaa\n  exit 1\nfi\nexec #{real_git} \"$@\"\n")
+    File.chmod(0o755, wrapper)
+
+    stdout, _stderr, status = run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
+    expect(status).not_to be_success
+    expect(stdout).to include('Removed zzz')
+    expect(local_branches(repo)).not_to include('aaa', 'zzz')
+    expect(File).not_to exist(File.join(repo, '.git', 'config.lock'))
+  end
+
+  it 'retains the prepared lock when the failed ref update cannot be verified' do
+    merged_branch(repo, 'feature')
+    git!(repo, 'config', 'branch.feature.remote', 'origin')
+    bin = File.join(sandbox, 'git-wrapper')
+    FileUtils.mkdir_p(bin)
+    real_git = `which git`.strip
+    marker = File.join(sandbox, 'attempted')
+    wrapper = File.join(bin, 'git')
+    File.write(wrapper, "#!/bin/sh\nif [ \"$1\" = update-ref ]; then touch #{marker}; exit 1; fi\nif [ -f #{marker} ] && [ \"$1\" = rev-parse ]; then exit 2; fi\nexec #{real_git} \"$@\"\n")
+    File.chmod(0o755, wrapper)
+
+    _stdout, stderr, status = run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
+    expect(status).not_to be_success
+    expect(stderr).to include('may have completed', 'prepared config remains')
+    expect(File).to exist(File.join(repo, '.git', 'config.lock'))
+    expect(local_branches(repo)).to include('feature')
+  end
+
+  it 'preserves config permissions under a restrictive umask' do
+    merged_branch(repo, 'feature')
+    git!(repo, 'config', 'branch.feature.remote', 'origin')
+    config = File.join(repo, '.git', 'config')
+    File.chmod(0o664, config)
+    old_umask = File.umask(0o077)
+    begin
+      _stdout, stderr, status = run
+      expect(status).to be_success, stderr
+      expect(File.stat(config).mode & 0o777).to eq(0o664)
+    ensure
+      File.umask(old_umask)
+    end
+  end
+
+  it 'reports the retained lock on interruption during update-ref' do
+    merged_branch(repo, 'feature')
+    bin = File.join(sandbox, 'git-wrapper')
+    FileUtils.mkdir_p(bin)
+    real_git = `which git`.strip
+    wrapper = File.join(bin, 'git')
+    File.write(wrapper, "#!/bin/sh\nif [ \"$1\" = update-ref ]; then kill -INT $PPID; sleep 1; exit 1; fi\nexec #{real_git} \"$@\"\n")
+    File.chmod(0o755, wrapper)
+
+    _stdout, stderr, status = run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
+    expect(status.exitstatus).to eq(130)
+    expect(stderr).to include('Interrupted', 'inspect the ref and prepared config')
+    expect(stderr).not_to include('traceback')
+    expect(File).to exist(File.join(repo, '.git', 'config.lock'))
+    expect(local_branches(repo)).to include('feature')
+  end
+
   it 'never touches a protected branch' do
     merged_branch(repo, 'develop')
 

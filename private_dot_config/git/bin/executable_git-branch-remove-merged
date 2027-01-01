@@ -165,6 +165,8 @@ class BranchRemoveMerged
         return skip(branch, 'could not record worktree release', ["  #{worktree}"]) unless record_release(record)
 
         git('worktree', 'remove', worktree)
+        @removed_worktrees += 1
+        out.puts "Removed worktree #{worktree}"
       end
     end
     blocker = branch_in_use(branch, attached: !dry_run)
@@ -485,7 +487,7 @@ class BranchRemoveMerged
     end
 
     @removed_branches += 1
-    @removed_worktrees += count
+    @removed_worktrees += count if dry_run
   end
 
   # Hold Git's config lock across the ref deletion. Prepare the replacement
@@ -496,8 +498,10 @@ class BranchRemoveMerged
     acquired = false
     ref_attempted = false
     begin
-      File.open(lock, File::WRONLY | File::CREAT | File::EXCL, File.stat(config).mode & 0o777) do |file|
+      mode = File.stat(config).mode & 0o7777
+      File.open(lock, File::WRONLY | File::CREAT | File::EXCL, mode) do |file|
         acquired = true
+        file.chmod(mode)
         file.write(File.binread(config))
       end
       keys = git('config', '--file', lock, '--name-only', '--list').lines(chomp: true)
@@ -510,14 +514,18 @@ class BranchRemoveMerged
       begin
         git('update-ref', '-d', "refs/heads/#{branch}", original_head)
       rescue GitError
-        # A surviving ref keeps the original config meaningful. If it cannot
-        # be read, retain the prepared file for recovery instead of guessing.
-        ref_attempted = false if git_value('rev-parse', '--verify', '--quiet', "refs/heads/#{branch}")
+        # A readable or absent ref leaves the original config safe to keep.
+        # Retain the prepared file only when the ref state is unreadable.
+        _stdout, _stderr, status = capture_utf8('git', 'rev-parse', '--verify', '--quiet', "refs/heads/#{branch}")
+        ref_attempted = false if status.success? || status.exitstatus == 1
         raise
       end
       File.rename(lock, config)
       acquired = false
       true
+    rescue Interrupt
+      @err.puts "Interrupted while removing #{branch}. The ref update may have completed; inspect the ref and prepared config at #{lock} before recovering." if ref_attempted
+      raise
     rescue GitError, SystemCallError => e
       @failed = true
       @err.puts "Could not remove #{branch}: #{e.message}"
@@ -584,5 +592,9 @@ if $PROGRAM_NAME == __FILE__
     exit 1
   end
 
-  exit BranchRemoveMerged.new(dry_run: dry_run).run
+  begin
+    exit BranchRemoveMerged.new(dry_run: dry_run).run
+  rescue Interrupt
+    exit 130
+  end
 end
