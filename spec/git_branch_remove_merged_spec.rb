@@ -140,8 +140,12 @@ RSpec.describe 'git branch-remove-merged' do
     expect(File.read(lock)).to eq('held')
   end
 
-  it 'releases the lock when another process deleted the ref and continues with the next branch' do
-    %w[aaa zzz].each { |branch| merged_branch(repo, branch) }
+  it 'drops the branch config when another process deleted the ref first' do
+    %w[aaa zzz].each do |branch|
+      merged_branch(repo, branch)
+      git!(repo, 'config', "branch.#{branch}.remote", 'origin')
+      git!(repo, 'config', "branch.#{branch}.merge", 'refs/heads/master')
+    end
     bin = File.join(sandbox, 'git-wrapper')
     FileUtils.mkdir_p(bin)
     real_git = `which git`.strip
@@ -149,10 +153,13 @@ RSpec.describe 'git branch-remove-merged' do
     File.write(wrapper, "#!/bin/sh\nif [ \"$1\" = update-ref ] && [ \"$3\" = refs/heads/aaa ]; then\n  #{real_git} update-ref -d refs/heads/aaa\n  exit 1\nfi\nexec #{real_git} \"$@\"\n")
     File.chmod(0o755, wrapper)
 
-    stdout, _stderr, status = run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
-    expect(status).not_to be_success
-    expect(stdout).to include('Removed zzz')
+    stdout, stderr, status = run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
+    expect(status).to be_success, stderr
+    expect(stdout).to include('Removed aaa', 'Removed zzz')
+    expect(stdout).not_to include('retry')
+    expect(stderr).not_to include('Could not remove aaa')
     expect(local_branches(repo)).not_to include('aaa', 'zzz')
+    expect(git!(repo, 'config', '--local', '--list')).not_to include('branch.aaa.', 'branch.zzz.')
     expect(File).not_to exist(File.join(repo, '.git', 'config.lock'))
   end
 
@@ -189,19 +196,41 @@ RSpec.describe 'git branch-remove-merged' do
     end
   end
 
-  it 'reports the retained lock on interruption during update-ref' do
+  def run_interrupted_during_update_ref(signal)
     merged_branch(repo, 'feature')
     bin = File.join(sandbox, 'git-wrapper')
     FileUtils.mkdir_p(bin)
     real_git = `which git`.strip
     wrapper = File.join(bin, 'git')
-    File.write(wrapper, "#!/bin/sh\nif [ \"$1\" = update-ref ]; then kill -INT $PPID; sleep 1; exit 1; fi\nexec #{real_git} \"$@\"\n")
+    File.write(wrapper, "#!/bin/sh\nif [ \"$1\" = update-ref ]; then kill -#{signal} $PPID; sleep 1; exit 1; fi\nexec #{real_git} \"$@\"\n")
     File.chmod(0o755, wrapper)
 
-    _stdout, stderr, status = run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
+    run(env: { 'PATH' => "#{bin}:#{ENV.fetch('PATH')}" })
+  end
+
+  it 'reports the retained lock on interruption during update-ref' do
+    _stdout, stderr, status = run_interrupted_during_update_ref('INT')
     expect(status.exitstatus).to eq(130)
     expect(stderr).to include('Interrupted', 'inspect the ref and prepared config')
-    expect(stderr).not_to include('traceback')
+    expect(stderr).not_to match(/^\s+from /)
+    expect(File).to exist(File.join(repo, '.git', 'config.lock'))
+    expect(local_branches(repo)).to include('feature')
+  end
+
+  it 'reports the retained lock on termination during update-ref' do
+    _stdout, stderr, status = run_interrupted_during_update_ref('TERM')
+    expect(status.exitstatus).to eq(143)
+    expect(stderr).to include('Interrupted', 'inspect the ref and prepared config')
+    expect(stderr).not_to match(/^\s+from /)
+    expect(File).to exist(File.join(repo, '.git', 'config.lock'))
+    expect(local_branches(repo)).to include('feature')
+  end
+
+  it 'reports the retained lock on hangup during update-ref' do
+    _stdout, stderr, status = run_interrupted_during_update_ref('HUP')
+    expect(status.exitstatus).to eq(129)
+    expect(stderr).to include('Interrupted', 'inspect the ref and prepared config')
+    expect(stderr).not_to match(/^\s+from /)
     expect(File).to exist(File.join(repo, '.git', 'config.lock'))
     expect(local_branches(repo)).to include('feature')
   end

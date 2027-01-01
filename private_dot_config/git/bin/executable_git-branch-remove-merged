@@ -514,16 +514,23 @@ class BranchRemoveMerged
       begin
         git('update-ref', '-d', "refs/heads/#{branch}", original_head)
       rescue GitError
-        # A readable or absent ref leaves the original config safe to keep.
-        # Retain the prepared file only when the ref state is unreadable.
-        _stdout, _stderr, status = capture_utf8('git', 'rev-parse', '--verify', '--quiet', "refs/heads/#{branch}")
-        ref_attempted = false if status.success? || status.exitstatus == 1
-        raise
+        case ref_state(branch)
+        when :present
+          # The ref is still there: the original config is the one to keep.
+          ref_attempted = false
+          raise
+        when :absent
+          # Another process deleted the ref first. The prepared config still
+          # removes its section, so apply it and treat the branch as gone.
+        else
+          # The ref state cannot be read; keep the prepared file for recovery.
+          raise
+        end
       end
       File.rename(lock, config)
       acquired = false
       true
-    rescue Interrupt
+    rescue SignalException
       @err.puts "Interrupted while removing #{branch}. The ref update may have completed; inspect the ref and prepared config at #{lock} before recovering." if ref_attempted
       raise
     rescue GitError, SystemCallError => e
@@ -538,6 +545,18 @@ class BranchRemoveMerged
     ensure
       File.unlink(lock) if acquired && !ref_attempted && File.exist?(lock)
     end
+  end
+
+  # :present, :absent or :unknown. Asked after a failed update-ref so a lost
+  # race with another process is not mistaken for a failure to delete the ref.
+  def ref_state(branch)
+    _stdout, _stderr, status = capture_utf8('git', 'rev-parse', '--verify', '--quiet', "refs/heads/#{branch}")
+    return :present if status.success?
+    return :absent if status.exitstatus == 1
+
+    :unknown
+  rescue SystemCallError
+    :unknown
   end
 
   def skip(branch, reason, detail = [])
@@ -592,9 +611,18 @@ if $PROGRAM_NAME == __FILE__
     exit 1
   end
 
+  %w[TERM HUP].each do |signal|
+    Signal.trap(signal) { raise SignalException, signal }
+  end
+
+  # An interrupting signal unwinds Open3.capture3 while its reader threads are
+  # still on the pipes, so they die with IOError once popen3 closes them. Their
+  # death notices would bury the recovery message under thread backtraces.
+  Thread.report_on_exception = false
+
   begin
     exit BranchRemoveMerged.new(dry_run: dry_run).run
-  rescue Interrupt
-    exit 130
+  rescue SignalException => e
+    exit 128 + e.signo
   end
 end
